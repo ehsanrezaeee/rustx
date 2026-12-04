@@ -30,6 +30,8 @@ export class SemanticProjection {
     this.listeners = new WeakMap();
     this.disposed = false;
     this.composing = new Set();
+    this.dragPointer = null;
+    this.suppressedClicks = new WeakSet();
     this.onSelection = () => {
       const el = document.activeElement;
       if (root.contains(el) && this.editable(el)) this.selection(el);
@@ -68,20 +70,37 @@ export class SemanticProjection {
     this.schedule();
     return !!result.default_prevented;
   }
+  cancelDrag() {
+    if (this.dragPointer) {
+      const { id, el } = this.dragPointer;
+      this.event(el, 'pointer_cancel', { pointer_id: id, pointer_type: 'mouse' });
+    }
+  }
   event(el, kind, extra = {}, native) {
     if (!this.app.dispatch) return false;
     const result = JSON.parse(
       this.app.dispatch(Number(el.dataset.node), JSON.stringify({ kind, ...extra })),
     );
     if (result.default_prevented && native?.cancelable) native.preventDefault();
-    if (result.pointer_capture && native?.pointerId !== undefined)
-      (this.elements.get(result.pointer_capture) || el).setPointerCapture(native.pointerId);
-    if (
-      result.pointer_released &&
-      native?.pointerId !== undefined &&
-      el.hasPointerCapture(native.pointerId)
-    )
-      el.releasePointerCapture(native.pointerId);
+    const pointer = native?.pointerId ?? extra.pointer_id;
+    if (result.pointer_capture && native?.pointerId !== undefined) {
+      const capture = this.elements.get(result.pointer_capture) || el;
+      if (result.drag_capture) this.dragPointer = { id: pointer, el: capture };
+      try {
+        capture.setPointerCapture(pointer);
+      } catch (error) {
+        if (!result.drag_capture) throw error;
+        this.cancelDrag();
+      }
+    }
+    const drag = this.dragPointer?.id === pointer ? this.dragPointer : null;
+    if (result.suppress_click) this.suppressedClicks.add(drag?.el || el);
+    if (result.pointer_released || result.suppress_click) {
+      if (drag) this.dragPointer = null;
+      const capture = drag?.el || el;
+      if (pointer !== undefined && capture.hasPointerCapture(pointer))
+        capture.releasePointerCapture(pointer);
+    }
     if (
       result.handled &&
       result.default_prevented &&
@@ -185,6 +204,10 @@ export class SemanticProjection {
       for (const kind of ['copy', 'cut', 'paste']) listen(kind, (e) => this.event(el, kind, {}, e));
     } else if (n.focusable) {
       listen('click', (e) => {
+        if (e.detail !== 0 && this.suppressedClicks.delete(el)) {
+          e.preventDefault();
+          return;
+        }
         if (tag === 'a') {
           this.event(
             el,
@@ -201,14 +224,22 @@ export class SemanticProjection {
     }
     listen('keydown', (e) => {
       // Browser/OS shortcuts keep their native behavior unless Rust handles them.
+      const composing = e.isComposing || this.composing.has(el);
       const prevented = this.event(
         el,
         'key_down',
-        { key: e.key, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey },
+        {
+          key: e.key,
+          shift: e.shiftKey,
+          ctrl: e.ctrlKey,
+          alt: e.altKey,
+          meta: e.metaKey,
+          composing,
+        },
         e,
       );
       let handled = false;
-      if (!prevented && e.key !== 'Tab' && this.app.key_event)
+      if (!prevented && !composing && e.key !== 'Tab' && this.app.key_event)
         handled = this.app.key_event(n.id, e.key, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey);
       if (handled) e.preventDefault();
       // A handled key changes Rust before the next visual frame. Update the
@@ -233,7 +264,8 @@ export class SemanticProjection {
       ['pointerenter', 'pointer_enter'],
       ['pointerleave', 'pointer_leave'],
     ]) {
-      listen(native, (e) =>
+      listen(native, (e) => {
+        if (kind === 'pointer_down') this.suppressedClicks.delete(el);
         this.event(
           el,
           kind,
@@ -250,9 +282,12 @@ export class SemanticProjection {
             alt: e.altKey,
           },
           e,
-        ),
-      );
+        );
+      });
     }
+    listen('lostpointercapture', (event) => {
+      if (this.dragPointer?.el === el && this.dragPointer.id === event.pointerId) this.cancelDrag();
+    });
     if (n.role === 'img' && n.focusable) {
       let pointer;
       listen('pointerdown', (e) => {
@@ -291,6 +326,7 @@ export class SemanticProjection {
     return el;
   }
   remove(id, el) {
+    if (this.dragPointer?.el === el) this.cancelDrag();
     this.listeners.get(el)?.abort();
     this.listeners.delete(el);
     this.composing.delete(el);
@@ -326,7 +362,7 @@ export class SemanticProjection {
     let modal;
     this.flat = flat;
     for (const n of flat) {
-      if (n.role === 'group' && !n.label && !n.control?.modal) continue;
+      if (n.role === 'group' && !n.label && !n.control?.modal && !n.draggable) continue;
       const g = boxes.get(n.id);
       if (!g) continue;
       seen.add(n.id);
@@ -410,7 +446,8 @@ export class SemanticProjection {
         width: `${Math.max(1, w)}px`,
         height: `${Math.max(1, h)}px`,
         zIndex: String(g.paint_order ?? 0),
-        pointerEvents: n.focusable || ['list', 'dialog'].includes(n.role) ? 'auto' : 'none',
+        pointerEvents:
+          n.focusable || n.draggable || ['list', 'dialog'].includes(n.role) ? 'auto' : 'none',
         clipPath:
           vw > 0 && vh > 0
             ? `inset(${Math.max(0, vy - y)}px ${Math.max(0, x + w - vx - vw)}px ${Math.max(0, y + h - vy - vh)}px ${Math.max(0, vx - x)}px)`

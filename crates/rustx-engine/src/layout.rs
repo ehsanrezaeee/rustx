@@ -18,6 +18,14 @@ impl BoxNode {
             self.children.iter().find_map(|c| c.find(id))
         }
     }
+    /// Apply this node's rectangular clip to the bounds inherited by its children.
+    pub fn clip_bounds(&self, inherited: Rect) -> Rect {
+        if self.node.style.clip {
+            inherited.intersect(self.rect)
+        } else {
+            inherited
+        }
+    }
     pub fn translate(&mut self, offset: Vec2) {
         self.rect = self.rect + offset;
         for c in &mut self.children {

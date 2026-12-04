@@ -237,7 +237,9 @@ async function mountHost() {
   watchDPR();
   listen(document, 'visibilitychange', () => {
     if (!document.hidden) schedule();
+    else projection.cancelDrag();
   });
+  listen(window, 'blur', () => projection.cancelDrag());
   listen(window, 'resize', resized);
   listen(window, 'dragover', (e) => {
     if (ready) e.preventDefault();

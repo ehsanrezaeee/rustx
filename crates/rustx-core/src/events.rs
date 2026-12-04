@@ -273,6 +273,9 @@ pub struct DispatchResult {
     pub default_prevented: bool,
     pub pointer_capture: Option<NodeId>,
     pub pointer_released: bool,
+    /// Host bookkeeping for typed drags. A terminal drag must not synthesize a click.
+    pub drag_capture: bool,
+    pub suppress_click: bool,
 }
 #[derive(Default)]
 pub(crate) struct DispatchState {

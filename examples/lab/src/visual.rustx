@@ -17,6 +17,137 @@ fn action() -> Style {
         .color_token(ColorToken::Background)
         .font_size(14.)
 }
+fn command_button(command: Command) -> View {
+    let text = command.shortcut.map_or_else(
+        || command.label.to_owned(),
+        |hint| format!("{} · {hint}", command.label),
+    );
+    Node::widget(Widget::Button)
+        .id(command.id)
+        .label(command.label)
+        .value(text)
+        .style(action())
+        .on_click(move |_| command.run())
+}
+
+#[derive(Clone, Copy)]
+struct SceneObjectId(u64);
+
+fn object_pin_controls(
+    cx: &Scope,
+    selection: Signal<Option<u64>>,
+    scene: Signal<Rc<CanvasScene>>,
+) -> View {
+    let pinned = cx.signal(None::<SceneObjectId>);
+    let show_pinned = pinned.clone();
+    let drop_pin = pinned.clone();
+    let drag_selection = selection.clone();
+    rustx! {
+        <Row style={ Style::row().gap(12.).wrap() }>
+            <Button
+                id="board-pin-object"
+                style={ action() }
+                drag_source={
+                    move || {
+                        let id = drag_selection.get()?;
+                        let color = scene.get().shape((id - 1) as usize).fill;
+                        Some(DragItem::new(
+                            SceneObjectId(id),
+                            DragPreview {
+                                width: 44.,
+                                height: 28.,
+                                color,
+                            },
+                        ))
+                    }
+                }
+                on_click={
+                    move |_| {
+                        if let Some(id) = selection.get() {
+                            let _ = pinned.set(Some(SceneObjectId(id)));
+                        }
+                    }
+                }
+            >
+                "Pin selected object"
+            </Button>
+            <Column
+                id="board-pin-target"
+                label="Pinned object drop area"
+                style={ panel().width(240.).border(1., 0x52647b) }
+                on_drop={
+                    move |id: &SceneObjectId| {
+                        let _ = drop_pin.set(Some(*id));
+                    }
+                }
+            >
+                <Text id="board-pin-status" live="polite">
+                    {
+                        move || {
+                            show_pinned.get().map_or_else(
+                                || "Drop selected object here".into(),
+                                |id| format!("Pinned object: {}", id.0),
+                            )
+                        }
+                    }
+                </Text>
+            </Column>
+        </Row>
+    }
+}
+
+fn scene_command_palette(cx: &Scope, state: OverlayState, commands: Vec<Command>) -> View {
+    let query = cx.signal(String::new());
+    let change = query.clone();
+    let search = Node::widget(Widget::TextInput)
+        .id("scene-command-search")
+        .label("Search scene commands")
+        .on_input(move |event| {
+            let _ = change.set(event.value);
+        });
+    let close = state.clone();
+    let results = dynamic(move || {
+        let query = query.get().trim().to_ascii_lowercase();
+        let mut results = Vec::new();
+        for command in commands
+            .iter()
+            .filter(|command| command.label.to_ascii_lowercase().contains(&query))
+        {
+            let close = close.clone();
+            let command = command.clone();
+            let id = format!("palette-{}", command.id);
+            results.push(
+                Node::widget(Widget::Button)
+                    .id(&id)
+                    .key(&id)
+                    .style(action())
+                    .value(command.label)
+                    .on_click(move |_| {
+                        command.run();
+                        close.close();
+                    }),
+            );
+        }
+        if results.is_empty() {
+            results.push(Node::text("No matching commands."));
+        }
+        Node::new(Kind::Div)
+            .style(Style::column().gap(8.))
+            .children(results)
+    });
+    dialog(
+        state,
+        "Scene commands",
+        Node::new(Kind::Div)
+            .style(Style::column().gap(12.).width(300.))
+            .children(vec![
+                Node::widget(Widget::Heading).value("Scene commands"),
+                search,
+                results,
+            ]),
+    )
+}
+
 #[component]
 pub fn VisualEngine(cx: Scope) -> View {
     let theme = cx.context::<ThemeContext>().unwrap().0;
@@ -83,16 +214,119 @@ pub fn VisualEngine(cx: Scope) -> View {
     let toggle_edit = edit_mode.clone();
     let editing = edit_mode.clone();
     let camera = cx.signal(Camera::default());
-    let left = camera.clone();
-    let right = camera.clone();
-    let zoom = camera.clone();
-    let reset = camera.clone();
+    let pan_left = Command::new("board-left", "Pan left", {
+        let camera = camera.clone();
+        move || {
+            let _ = camera.update(|c| c.pan(120., 0.));
+        }
+    })
+    .with_shortcut(Shortcut::new("j"));
+    let pan_right = Command::new("board-right", "Pan right", {
+        let camera = camera.clone();
+        move || {
+            let _ = camera.update(|c| c.pan(-120., 0.));
+        }
+    })
+    .with_shortcut(Shortcut::new("l"));
+    let zoom_in = Command::new("board-zoom", "Zoom in", {
+        let camera = camera.clone();
+        move || {
+            let _ = camera.update(|c| c.zoom_at(160., 120., 1.25));
+        }
+    })
+    .with_shortcut(Shortcut::new("z"));
+    let reset_camera = Command::new("board-reset", "Reset camera", {
+        let camera = camera.clone();
+        move || {
+            let _ = camera.set(Camera::default());
+        }
+    })
+    .with_shortcut(Shortcut::new("r"));
+    let palette = OverlayState::new(&cx);
+    let open_palette = Command::new("board-commands", "Scene commands", {
+        let palette = palette.clone();
+        move || palette.show()
+    })
+    .with_shortcut(Shortcut::new("k"));
+    let camera_commands = vec![pan_left, pan_right, zoom_in, reset_camera];
+    let palette_view = {
+        let palette = palette.clone();
+        let commands = camera_commands.clone();
+        dynamic(move || {
+            if !palette.open.get() {
+                return Node::fragment(vec![]);
+            }
+            let state = palette.clone();
+            let commands = commands.clone();
+            Node::component("SceneCommandPalette", move |cx| {
+                scene_command_palette(&cx, state.clone(), commands.clone())
+            })
+        })
+    };
+    let toolbar = camera_commands
+        .iter()
+        .cloned()
+        .chain(std::iter::once(open_palette.clone()))
+        .map(command_button)
+        .collect::<Vec<_>>();
+    let bindings = camera_commands
+        .into_iter()
+        .chain(std::iter::once(open_palette));
     let shown = camera.clone();
     let position = camera.clone();
     let gestures = camera.clone();
     let hit_scene = scene.clone();
     let pick = cx.signal(None::<u64>);
-    let pick_shown = pick.clone();
+    let pin_controls = object_pin_controls(&cx, pick.clone(), scene.clone());
+    let object_query = cx.signal(String::new());
+    let search_status = cx.signal(String::new());
+    let locate_object = {
+        let query = object_query.clone();
+        let status = search_status.clone();
+        let scene = scene.clone();
+        let pick = pick.clone();
+        let camera = camera.clone();
+        move || {
+            // This demo creates objects with contiguous, one-based IDs.
+            let target = query
+                .get()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|id| id.checked_sub(1));
+            let scene = scene.get();
+            let Some(index) = target.filter(|index| *index < scene.len()) else {
+                let _ = status.set(format!("Enter an object ID from 1 to {}.", scene.len()));
+                return;
+            };
+            let shape = scene.shape(index);
+            let bounds = shape.transform.bounds(shape.bounds);
+            let _ = pick.set(Some(shape.id));
+            let _ = camera.set(Camera {
+                x: bounds.x0 - 20.,
+                y: bounds.y0 - 20.,
+                zoom: 1.,
+            });
+            let _ = status.set(String::new());
+        }
+    };
+    let locate_with_key = locate_object.clone();
+    let selected_object = {
+        let scene = scene.clone();
+        let pick = pick.clone();
+        move || {
+            let Some(id) = pick.get() else {
+                return "Selected object: None yet".into();
+            };
+            let scene = scene.get();
+            let shape = scene.shape(id as usize - 1);
+            let bounds = shape.transform.bounds(shape.bounds);
+            format!(
+                "Selected object: {id} · x {:.0}, y {:.0}",
+                bounds.x0, bounds.y0
+            )
+        }
+    };
     let key_pick = pick.clone();
     let key_scene = scene.clone();
     let key_mode = edit_mode.clone();
@@ -202,56 +436,14 @@ pub fn VisualEngine(cx: Scope) -> View {
                     </Text>
                 </Column>
             </Div>
-            <Column style={ panel() }>
+            <Column id="scene-workspace" style={ panel() } commands={ bindings }>
                 <Text style={ Style::column().font_size(24.) }>
                     { "Drawing board" }
                 </Text>
                 <Row style={ Style::row().gap(8.).wrap() }>
-                    <Button
-                        id="board-left"
-                        style={ action() }
-                        on_click={
-                            move |_| {
-                                let _ = left.update(|c| c.pan(120., 0.));
-                            }
-                        }
-                    >
-                        { "Pan left" }
-                    </Button>
-                    <Button
-                        id="board-right"
-                        style={ action() }
-                        on_click={
-                            move |_| {
-                                let _ = right.update(|c| c.pan(-120., 0.));
-                            }
-                        }
-                    >
-                        { "Pan right" }
-                    </Button>
-                    <Button
-                        id="board-zoom"
-                        style={ action() }
-                        on_click={
-                            move |_| {
-                                let _ = zoom.update(|c| c.zoom_at(160., 120., 1.25));
-                            }
-                        }
-                    >
-                        { "Zoom in" }
-                    </Button>
-                    <Button
-                        id="board-reset"
-                        style={ action() }
-                        on_click={
-                            move |_| {
-                                let _ = reset.set(Camera::default());
-                            }
-                        }
-                    >
-                        { "Reset camera" }
-                    </Button>
+                    { toolbar }
                 </Row>
+                { palette_view }
                 <Button
                     id="board-edit"
                     style={ action() }
@@ -278,18 +470,49 @@ pub fn VisualEngine(cx: Scope) -> View {
                     { move || export_status.get() }
                 </Text>
                 <Text id="board-picked">
-                    {
-                        move || {
-                            format!(
-                                "Selected object: {}",
-                                pick_shown
-                                    .get()
-                                    .map(|n| n.to_string())
-                                    .unwrap_or_else(|| "None yet".into())
-                            )
-                        }
-                    }
+                    { move || selected_object() }
                 </Text>
+                <Row style={ Style::row().gap(8.).wrap() }>
+                    <Label id="board-object-label">
+                        { "Object ID" }
+                    </Label>
+                    <TextInput
+                        id="board-object-id"
+                        label="Object ID"
+                        labelled_by="board-object-label"
+                        style={
+                            Style::column()
+                                .width(150.)
+                                .height(42.)
+                                .padding(10.)
+                                .border(1., 0x52647b)
+                        }
+                        on_input={
+                            move |event| {
+                                let _ = object_query.set(event.value);
+                            }
+                        }
+                        on_key_down={
+                            move |event: Event| {
+                                if event.data.key == "Enter" && !event.data.composing {
+                                    locate_with_key();
+                                    event.prevent_default();
+                                }
+                            }
+                        }
+                    />
+                    <Button
+                        id="board-find-object"
+                        style={ action() }
+                        on_click={ move |_| locate_object() }
+                    >
+                        { "Find object by ID" }
+                    </Button>
+                </Row>
+                <Text live="polite">
+                    { move || search_status.get() }
+                </Text>
+                { pin_controls }
                 <Text id="camera-state">
                     {
                         move || {

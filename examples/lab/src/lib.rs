@@ -57,6 +57,117 @@ pub fn engine_with_environment(
         h,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustx_engine::testing::{Modifiers, TestApp};
+
+    #[test]
+    fn scene_workspace_replays_lookup_edit_and_palette() {
+        let mut app = TestApp::from_engine((960., 600.), engine().0);
+        assert!(app.focus("nav-engine"));
+        assert!(app.press_key("Enter"));
+
+        assert!(app.focus("board-object-id"));
+        let input = app.focused().unwrap();
+        assert!(app.visible_bounds("board-object-id").is_some());
+        assert!(app.type_text("12"));
+        {
+            let semantics = app.semantics();
+            let field = semantics.find("board-object-id").unwrap();
+            assert_eq!(field.role, "textbox");
+            assert_eq!(field.label, "Object ID");
+            assert_eq!(field.value, "12");
+            assert_eq!(field.id, input);
+        }
+        assert!(app.press_key("Enter"));
+        let selection = |app: &TestApp| app.snapshot().find("board-picked").unwrap().text_content();
+        assert_eq!(selection(&app), "Selected object: 12 · x 660, y 0");
+
+        assert!(app.focus("board-edit"));
+        app.click_at(app.visible_bounds("board-edit").unwrap().center());
+        assert!(app.focus("drawing-board"));
+        let canvas = app.focused().unwrap();
+        assert!(app.press_key("ArrowRight"));
+        assert_eq!(selection(&app), "Selected object: 12 · x 670, y 0");
+
+        let camera = |app: &TestApp| app.snapshot().find("drawing-board").unwrap().camera;
+        assert!(app.press_key("z"));
+        assert_eq!(camera(&app).zoom, 1.25);
+        assert!(app.press_key("k"));
+        let semantics = app.semantics();
+        let search = semantics.find("scene-command-search").unwrap();
+        assert_eq!(app.focused(), Some(search.id));
+        assert_eq!(search.role, "textbox");
+        assert_eq!(search.label, "Search scene commands");
+        assert_eq!(
+            app.visible_bounds("scene-command-search"),
+            app.bounds("scene-command-search")
+        );
+        assert!(app.visible_bounds("scene-command-search").is_some());
+        assert!(!app.focus("drawing-board"));
+
+        for key in ["r", "e", "s"] {
+            assert!(app.press_key(key));
+        }
+        let semantics = app.semantics();
+        assert_eq!(semantics.find("scene-command-search").unwrap().value, "res");
+        assert!(semantics.find("palette-board-zoom").is_none());
+        assert_eq!(camera(&app).zoom, 1.25);
+        assert!(app.press_key("Tab"));
+        let reset = semantics.find("palette-board-reset").unwrap();
+        assert_eq!(reset.role, "button");
+        assert_eq!(app.focused(), Some(reset.id));
+        app.press_key("r");
+        assert_eq!(camera(&app).zoom, 1.25);
+        assert!(app.press_key_with_modifiers(
+            "Tab",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            }
+        ));
+        assert_eq!(app.focused(), Some(search.id));
+        assert!(app.press_key("Tab"));
+        assert!(app.press_key("Enter"));
+        assert_eq!(camera(&app), rustx::drawing::Camera::default());
+        assert!(app.semantics().find("scene-command-search").is_none());
+        assert_eq!(app.focused(), Some(canvas));
+
+        assert!(app.press_key("k"));
+        assert!(app.press_key("Escape"));
+        assert!(app.semantics().find("scene-command-search").is_none());
+        assert_eq!(app.focused(), Some(canvas));
+        let tree = app.snapshot();
+        assert_eq!(tree.find("board-object-id").unwrap().id, input);
+        assert_eq!(selection(&app), "Selected object: 12 · x 670, y 0");
+    }
+
+    #[test]
+    fn runtime_lab_reorder_preserves_the_edited_component() {
+        let mut app = TestApp::from_engine((960., 600.), engine().0);
+        assert!(app.focus("nav-lab"));
+        assert!(app.press_key("Enter"));
+
+        assert!(app.focus("edit-ALPHA"));
+        let editor = app.focused().unwrap();
+        assert!(app.press_key("End"));
+        assert!(app.type_text(" updated"));
+        let before = app.bounds("edit-ALPHA").unwrap();
+        assert!(app.focus("reverse"));
+        assert!(app.press_key("Enter"));
+        let tree = app.semantics();
+        assert_eq!(tree.find("edit-ALPHA").unwrap().id, editor);
+        assert_eq!(tree.find("edit-ALPHA").unwrap().value, "Task ALPHA updated");
+        assert_eq!(tree.find("edit-BETA").unwrap().value, "Task BETA");
+        assert_ne!(app.bounds("edit-ALPHA").unwrap().x0, before.x0);
+        assert!(app.focus("edit-ALPHA"));
+        app.resize((390., 620.), 2.);
+        assert_eq!(app.focused(), Some(editor));
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use super::*;

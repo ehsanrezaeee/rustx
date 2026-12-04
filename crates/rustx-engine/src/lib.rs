@@ -6,6 +6,7 @@ pub mod cache;
 pub mod controls;
 pub mod cpu;
 pub mod diagnostics;
+mod drag;
 pub mod drawing;
 pub mod editing;
 pub mod gpu;
@@ -13,6 +14,7 @@ pub mod gpu;
 pub mod host;
 pub mod layout;
 pub mod scene;
+pub mod testing;
 pub mod text;
 pub mod world;
 use layout::{BoxNode, LayoutEngine};
@@ -132,6 +134,7 @@ pub struct Engine {
     hovered: Option<NodeId>,
     last_pointer: Option<Point>,
     dragged: bool,
+    drag: Option<drag::DragGesture>,
     pointer_default_prevented: bool,
     scroll: f64,
     applied_scroll: f64,
@@ -177,6 +180,7 @@ impl Engine {
             hovered: None,
             last_pointer: None,
             dragged: false,
+            drag: None,
             pointer_default_prevented: false,
             scroll: 0.,
             applied_scroll: 0.,
@@ -232,6 +236,11 @@ impl Engine {
         id: NodeId,
         event: rustx_core::EventData,
     ) -> rustx_core::DispatchResult {
+        if self.drag.is_some() && event.is_valid() {
+            if let Some(result) = self.drag_event(&event) {
+                return result;
+            }
+        }
         fn walk(b: &BoxNode, out: &mut std::collections::HashMap<NodeId, (f64, f64)>) {
             out.insert(b.node.id, (b.rect.x0, b.rect.y0));
             for child in &b.children {
@@ -308,6 +317,9 @@ impl Engine {
         let extend = event.shift;
         let text_pointer = event.pointer_type != rustx_core::PointerType::Touch;
         let point = Point::new(event.x, event.y);
+        let drag_press =
+            (pointer_down && primary && event.pointer_type == rustx_core::PointerType::Mouse)
+                .then_some((pointer_id, point));
         let mut result = self.runtime.dispatch_with_origins(id, event, &origins);
         let drag = self
             .text_drag
@@ -361,6 +373,9 @@ impl Engine {
                     result.pointer_capture = Some(slider);
                 }
             }
+        }
+        if let Some((pointer, press)) = drag_press {
+            self.prepare_drag(id, pointer, press, &mut result);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if link_default && !result.default_prevented {
@@ -599,6 +614,15 @@ impl Engine {
         }
         let mut modals = Vec::new();
         visible_modals(&snapshot, &mut modals);
+        if let Some(drag) = &self.drag {
+            let root = modals.last().copied().unwrap_or(&snapshot);
+            if !find_visible(root, drag.source)
+                .is_some_and(|node| node.draggable && !node.control.disabled)
+                || !find_visible(root, drag.receiver).is_some_and(|node| !node.control.disabled)
+            {
+                self.cancel_drag();
+            }
+        }
         let retained = self
             .modal_openers
             .iter()
@@ -775,6 +799,15 @@ impl Engine {
         );
         self.scene.reset();
         self.scene.append(&logical, Some(Affine::scale(scale)));
+        if let Some((shape, ink)) = self.drag_preview() {
+            self.scene.fill(
+                vello::peniko::Fill::NonZero,
+                Affine::scale(scale),
+                color(ink),
+                None,
+                &shape,
+            );
+        }
         // Notify once per actual committed offset change. A cancelled wheel or
         // a scroll request clamped at a boundary produces no Scroll event.
         fn collect_scroll(b: &BoxNode, offsets: &mut std::collections::HashMap<NodeId, f64>) {
@@ -947,6 +980,10 @@ impl Engine {
         self.dirty = true;
     }
     pub fn cancel(&mut self) {
+        self.cancel_drag();
+        if let Some(drag) = self.drag.take() {
+            self.runtime.release_pointer(drag.pointer);
+        }
         if let Some(id) = self.runtime.captured_pointer(0).or(self.pressed) {
             self.runtime.dispatch(
                 id,
@@ -1028,6 +1065,15 @@ impl Engine {
             || !ctrl && !meta && !alt && key.chars().count() == 1 && self.insert_text(key)
     }
     fn key_action(&mut self, key: &str, shift: bool, ctrl: bool, alt: bool, meta: bool) -> bool {
+        if key == "Escape"
+            && !self
+                .focus
+                .and_then(|id| self.runtime.editor(id))
+                .is_some_and(|editor| editor.is_composing())
+            && self.cancel_drag()
+        {
+            return true;
+        }
         if key == "Tab" && self.focus.is_none() {
             self.tab(shift);
             return true;
@@ -1040,6 +1086,10 @@ impl Engine {
         event.ctrl = ctrl;
         event.alt = alt;
         event.meta = meta;
+        event.composing = self
+            .runtime
+            .editor(id)
+            .is_some_and(|editor| editor.is_composing());
         let result = self.runtime.dispatch(id, event);
         if result.default_prevented {
             self.dirty = true;
@@ -1420,6 +1470,74 @@ mod focus_tests {
 
     fn button(id: &str) -> Node {
         Node::widget(Widget::Button).id(id).value(id)
+    }
+
+    #[test]
+    fn commands_follow_focus_and_stop_at_the_active_modal() {
+        use rustx_core::{Command, EventData, Shortcut};
+        use std::cell::Cell;
+
+        let hits = Rc::new(Cell::new(0));
+        let saved = hits.clone();
+        let mut engine = Engine::new(move |cx| {
+            let modal = OverlayState::new(&cx);
+            let outer = saved.clone();
+            let inner = saved.clone();
+            Node::widget(Widget::Column).children(vec![
+                button("outside"),
+                Node::widget(Widget::Column)
+                    .commands([Command::new("outer", "Outer", move || {
+                        outer.set(outer.get() + 1);
+                    })
+                    .with_shortcut(Shortcut::new("r"))])
+                    .children(vec![
+                        button("open").on_click({
+                            let modal = modal.clone();
+                            move |_| modal.show()
+                        }),
+                        button("inner").commands([Command::new("inner", "Inner", move || {
+                            inner.set(inner.get() + 10);
+                        })
+                        .with_shortcut(Shortcut::new("r"))]),
+                        Node::widget(Widget::TextInput).id("editor"),
+                        dialog(modal, "Test dialog", button("modal-child")),
+                    ]),
+            ])
+        });
+        engine.frame(500., 360., 1.);
+        let tree = engine.runtime.snapshot();
+        let id = |name| tree.find(name).unwrap().id;
+        let opener = id("open");
+        engine.focus_node(opener);
+        assert!(engine.key("r", false, false, false, false));
+        assert_eq!(hits.get(), 1);
+        let mut composing = EventData::key("r");
+        composing.composing = true;
+        assert!(!engine.dispatch(opener, composing).default_prevented);
+        assert!(!engine.key("r", true, false, false, false));
+        engine.focus_node(id("inner"));
+        assert!(engine.key("r", false, false, false, false));
+        assert_eq!(hits.get(), 11);
+        engine.focus_node(id("outside"));
+        assert!(!engine.key("r", false, false, false, false));
+        engine.focus_node(id("editor"));
+        assert!(engine.key("r", false, false, false, false));
+        assert_eq!(
+            engine.runtime.edit_value(id("editor")).as_deref(),
+            Some("r")
+        );
+        engine.focus_node(opener);
+        engine.activate();
+        engine.frame(500., 360., 1.);
+        assert_eq!(
+            engine.focused_node(),
+            Some(engine.runtime.snapshot().find("modal-child").unwrap().id)
+        );
+        assert!(!engine.key("r", false, false, false, false));
+        assert!(engine.key("Escape", false, false, false, false));
+        engine.frame(500., 360., 1.);
+        assert_eq!(engine.focused_node(), Some(opener));
+        assert_eq!(hits.get(), 11);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

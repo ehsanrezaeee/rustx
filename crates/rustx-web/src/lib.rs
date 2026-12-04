@@ -58,6 +58,7 @@ impl WebApp {
                 self.cpu.focus(b, self.engine.focused_node(), dpr);
                 self.cpu
                     .editing(b, self.engine.focused_node(), &mut self.engine.text, dpr);
+                self.cpu.drag_preview(self.engine.drag_preview(), dpr);
             }
         }
         dirty
@@ -70,11 +71,7 @@ impl WebApp {
             clip: rustx_engine::vello::kurbo::Rect,
             scroll: Option<u64>,
         ) {
-            let local_clip = if b.node.style.clip {
-                clip.intersect(b.rect)
-            } else {
-                clip
-            };
+            let local_clip = b.clip_bounds(clip);
             let scroll = if b.node.role == Some("list") {
                 Some(b.node.id)
             } else {

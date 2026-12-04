@@ -2,7 +2,11 @@
 pub mod allocation;
 mod assets;
 pub use assets::*;
+mod commands;
+pub use commands::*;
+mod drag;
 pub mod drawing;
+pub use drag::{DragItem, DragPreview};
 mod errors;
 pub mod events;
 pub mod widgets;
@@ -74,6 +78,11 @@ pub struct Node {
     pub control: ControlState,
     pub editing: Option<Editor>,
     pub listeners: Vec<EventListener>,
+    pub commands: Vec<Command>,
+    #[doc(hidden)]
+    pub drag_source: Option<drag::DragSource>,
+    #[doc(hidden)]
+    pub drop_target: Option<drag::DropTarget>,
     pub role: Option<&'static str>,
     pub position: Option<(usize, usize)>,
     pub drawing: Option<Rc<drawing::CanvasScene>>,
@@ -102,6 +111,9 @@ impl Node {
             control: ControlState::default(),
             editing: None,
             listeners: vec![],
+            commands: vec![],
+            drag_source: None,
+            drop_target: None,
             role: None,
             position: None,
             drawing: None,
@@ -156,6 +168,11 @@ impl Node {
             capture: true,
             callback: Rc::new(f),
         });
+        self
+    }
+    /// Resolve matching shortcuts from the focused node toward this ancestor.
+    pub fn commands(mut self, commands: impl IntoIterator<Item = Command>) -> Self {
+        self.commands.extend(commands);
         self
     }
     pub fn fragment(children: Vec<View>) -> Self {
@@ -319,6 +336,7 @@ pub struct Snapshot {
     pub app_id: Option<String>,
     pub label: Option<String>,
     pub interactive: bool,
+    pub draggable: bool,
     pub children: Vec<Snapshot>,
 }
 impl Snapshot {
@@ -353,6 +371,7 @@ impl Snapshot {
 pub struct SemanticNode {
     pub control: ControlState,
     pub focusable: bool,
+    pub draggable: bool,
     pub position: Option<(usize, usize)>,
     pub id: u64,
     pub role: &'static str,
@@ -360,6 +379,16 @@ pub struct SemanticNode {
     pub value: String,
     pub app_id: Option<String>,
     pub children: Vec<SemanticNode>,
+}
+impl SemanticNode {
+    /// Find a semantic node by its author-provided ID.
+    pub fn find(&self, app_id: &str) -> Option<&Self> {
+        if self.app_id.as_deref() == Some(app_id) {
+            Some(self)
+        } else {
+            self.children.iter().find_map(|child| child.find(app_id))
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Commit {
@@ -1084,8 +1113,11 @@ impl Runtime {
                     || b.node.on_scroll.is_some()
                     || b.node.on_scroll_to.is_some()
                     || b.node.control.editable
+                    || b.node.drag_source.is_some()
+                    || b.node.drop_target.is_some()
                     || !b.node.listeners.is_empty()
                     || matches!(b.node.kind, Kind::Button | Kind::Input),
+                draggable: b.node.drag_source.is_some(),
                 children,
             }
         }
@@ -1123,6 +1155,7 @@ impl Runtime {
             SemanticNode {
                 control,
                 focusable: s.focusable(),
+                draggable: s.draggable,
                 position: s.position,
                 id: s.id,
                 role,
@@ -1259,6 +1292,69 @@ impl Runtime {
         self.pointer_captures.insert(pointer_id, id);
         true
     }
+
+    #[doc(hidden)]
+    pub fn release_pointer(&mut self, pointer_id: u64) -> bool {
+        self.pointer_captures.remove(&pointer_id).is_some()
+    }
+
+    fn node_path(&self, target: NodeId) -> Vec<(NodeId, Node)> {
+        fn path(m: &Mount, id: NodeId, out: &mut Vec<(NodeId, Node)>) -> bool {
+            let b = m.borrow();
+            let before = out.len();
+            out.push((b.id, b.node.clone()));
+            if b.id == id || b.children.iter().any(|c| path(c, id, out)) {
+                true
+            } else {
+                out.truncate(before);
+                false
+            }
+        }
+        let mut nodes = Vec::new();
+        path(&self.root, target, &mut nodes);
+        nodes
+    }
+
+    fn drag_path(&self, target: NodeId, modal: Option<NodeId>) -> Vec<(NodeId, Node)> {
+        let mut nodes = self.node_path(target);
+        if nodes
+            .iter()
+            .any(|(_, node)| node.control.disabled || node.control.hidden)
+        {
+            nodes.clear();
+        } else if let Some(modal) = modal {
+            if let Some(index) = nodes.iter().position(|(id, _)| *id == modal) {
+                nodes.drain(..index);
+            } else {
+                nodes.clear();
+            }
+        }
+        nodes
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_drag(
+        &self,
+        target: NodeId,
+        modal: Option<NodeId>,
+    ) -> Option<(NodeId, DragItem)> {
+        let (source, prepare) = self
+            .drag_path(target, modal)
+            .into_iter()
+            .rev()
+            .find_map(|(id, node)| node.drag_source.map(|prepare| (id, prepare)))?;
+        Some((source, prepare()?))
+    }
+
+    #[doc(hidden)]
+    pub fn drop_drag(&self, target: NodeId, modal: Option<NodeId>, item: DragItem) -> bool {
+        self.drag_path(target, modal)
+            .into_iter()
+            .rev()
+            .filter_map(|(_, node)| node.drop_target)
+            .any(|drop| drop(item.payload()))
+    }
+
     /// Dispatch against a cloned committed path. A handler may update signals without
     /// changing this event's path; the next commit observes those updates.
     pub fn dispatch(&mut self, target: NodeId, data: EventData) -> DispatchResult {
@@ -1276,17 +1372,6 @@ impl Runtime {
                 ..Default::default()
             };
         }
-        fn path(m: &Mount, id: NodeId, out: &mut Vec<(NodeId, Node)>) -> bool {
-            let b = m.borrow();
-            let before = out.len();
-            out.push((b.id, b.node.clone()));
-            if b.id == id || b.children.iter().any(|c| path(c, id, out)) {
-                true
-            } else {
-                out.truncate(before);
-                false
-            }
-        }
         let pointer = matches!(
             data.kind,
             EventKind::PointerMove | EventKind::PointerUp | EventKind::PointerCancel
@@ -1301,8 +1386,8 @@ impl Runtime {
         // modal). Preserve the captured target for this dispatch first.
         let pointer_released = matches!(data.kind, EventKind::PointerUp | EventKind::PointerCancel)
             && self.pointer_captures.remove(&data.pointer_id).is_some();
-        let mut nodes = vec![];
-        if !path(&self.root, target, &mut nodes) {
+        let nodes = self.node_path(target);
+        if nodes.is_empty() {
             self.pointer_captures.remove(&data.pointer_id);
             return DispatchResult {
                 pointer_released,
@@ -1320,7 +1405,8 @@ impl Runtime {
                 .find_map(modal)
                 .or_else(|| b.node.control.modal.then_some(b.id))
         }
-        if let Some(modal) = modal(&self.root) {
+        let active_modal = modal(&self.root);
+        if let Some(modal) = active_modal {
             if !nodes.iter().any(|(id, _)| *id == modal)
                 && !matches!(
                     data.kind,
@@ -1391,6 +1477,30 @@ impl Runtime {
             }
         }
         let node = &nodes.last().unwrap().1;
+        if data.kind == EventKind::KeyDown
+            && !data.composing
+            && node.editing.is_none()
+            && !node.control.editable
+            && node.kind != Kind::Input
+            && !state.borrow().stopped
+            && !state.borrow().result.default_prevented
+        {
+            let modal_start = nodes
+                .iter()
+                .position(|(id, _)| Some(*id) == active_modal)
+                .unwrap_or(0);
+            if let Some(command) = nodes[modal_start..]
+                .iter()
+                .rev()
+                .flat_map(|(_, node)| &node.commands)
+                .find(|cmd| cmd.shortcut.is_some_and(|shortcut| shortcut.matches(&data)))
+            {
+                command.run();
+                let mut state = state.borrow_mut();
+                state.result.handled = true;
+                state.result.default_prevented = true;
+            }
+        }
         if node.control.disabled || node.control.hidden {
             state.borrow_mut().result.default_prevented = true;
         }

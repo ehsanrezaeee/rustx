@@ -70,6 +70,7 @@ impl Software {
         self.renderer.focus(root, e.focused_node(), dpr);
         self.renderer
             .editing(root, e.focused_node(), &mut e.text, dpr);
+        self.renderer.drag_preview(e.drag_preview(), dpr);
         self.surface
             .resize(w.try_into().unwrap(), h.try_into().unwrap())
             .map_err(|e| e.to_string())?;

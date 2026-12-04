@@ -19,7 +19,7 @@ Use application workflows to decide what to build. For web performance, compare 
 
 ## Continue RP-010
 
-Apple M3 Metal presentation, a drawable timeout retry, and CPU recovery after intentional device destruction passed. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D. Direct fills for pixel-aligned rectangles reduced RustX rasterization p95. Profile clipping and per-shape paint work before choosing another optimization. Comparable GPU and presentation measurements and Windows and Linux GPU evidence remain open.
+Apple M3 Metal presentation, a drawable timeout retry, and CPU recovery after intentional device destruction passed. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D. Direct rectangle fills and pixel-aligned canvas clipping reduced rasterization p95. Preparation now takes longer than rasterization at p95 in both RustX paths on this workload. Profile preparation before choosing the next CPU optimization. Comparable GPU and presentation measurements and Windows and Linux GPU evidence remain open.
 
 ## Finish RP-009 platform checks
 
@@ -35,6 +35,7 @@ macOS CPU startup passed on Intel in CI and on Apple Silicon locally. The Apple 
 
 ## Validate and hand off
 
+- Use `rustx_engine::testing::TestApp` for windowless application scenarios. The lab tests drive the current Engine and Runtime Lab routes and assert state, focus, layout, and shared semantics. Replay host-specific behavior on the relevant platform.
 - Run `cargo fmt --all -- --check`, `cargo test --workspace --locked`, and `npm run format:check` after installing the contributor Node dependencies with `npm ci`.
 - Rebuild the CLI after editing the embedded web host, templates, or feature guide. Build a fresh web bundle and replay the changed demo in a browser. Check native behavior in a native window.
 - Put standalone test harnesses and logs in `.rustx/validation/`. The prior local suites were moved to `.rustx/validation/legacy/` on the cleanup machine. A fresh checkout can recover the old files from Git history when needed. Inline Rust unit checks stay with their implementation.
