@@ -654,6 +654,9 @@ impl ApplicationHandler<()> for App {
                 }
                 self.frames += 1;
                 if self.smoke > 0 {
+                    // Report the renderer after presentation and any CPU recovery.
+                    let renderer = if self.gpu.is_some() { "GPU" } else { "CPU" };
+                    eprintln!("RustX: {renderer} frame {}/{}", self.frames, self.smoke);
                     if self.frames >= self.smoke {
                         events.exit()
                     } else {

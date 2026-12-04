@@ -1,7 +1,7 @@
 //! Native semantic projection through AccessKit (Windows UI Automation and
 //! macOS NSAccessibility). Actual assistive-technology tasks remain platform
 //! acceptance gates; portable tree tests cannot certify a screen reader.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod live_regions;
 
 use crate::{layout::BoxNode, Engine};
@@ -605,7 +605,7 @@ pub struct NativeAccessibility {
     latest: Arc<Mutex<Option<TreeUpdate>>>,
     receiver: mpsc::Receiver<ActionRequest>,
     scale: f64,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     live_regions: live_regions::LiveRegions,
 }
 impl NativeAccessibility {
@@ -628,7 +628,7 @@ impl NativeAccessibility {
             latest,
             receiver,
             scale: window.scale_factor(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             live_regions: live_regions::LiveRegions::default(),
         }
     }
@@ -643,7 +643,7 @@ impl NativeAccessibility {
     }
     pub fn update_at_scale(&mut self, engine: &Engine, scale: f64) {
         let update = project(engine, scale);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let update = {
             let mut update = update;
             self.live_regions

@@ -687,6 +687,12 @@ impl ScrollState {
     }
 }
 pub fn scroll_view(state: ScrollState, content: View) -> View {
+    scroll_view_with_label(state, content, "")
+}
+
+/// A scroll view whose keyboard focus stop has an accessible name.
+pub fn scroll_view_with_label(state: ScrollState, content: View, label: impl Into<String>) -> View {
+    let label = label.into();
     dynamic(move || {
         let offset = state.offset.get();
         let offset = if offset.is_finite() {
@@ -727,6 +733,7 @@ pub fn scroll_view(state: ScrollState, content: View) -> View {
             .children(vec![Node::widget(Widget::Column)
                 .style(Style::column().translate(0., -offset as f32))
                 .children(vec![content.clone()])]);
+        node.label = (!label.is_empty()).then(|| label.clone());
         node.control.scroll_offset = Some(offset);
         node
     })
