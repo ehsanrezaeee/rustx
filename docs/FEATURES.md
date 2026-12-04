@@ -46,7 +46,7 @@ pub fn app(cx: Scope) -> View {
 
 ## Test an application
 
-Use [`rustx_engine::testing::TestApp`](../crates/rustx-engine/src/testing.rs) in an ordinary Rust test. Mount a root view with `TestApp::new` or pass a configured engine to `TestApp::from_engine`. The harness sends logical keys, committed text, pointer clicks, and wheel events through the engine and runs one frame after each input. Query nodes by their RustX IDs to check focus, layout bounds, values, canvas state, and shared semantics.
+Use [`rustx_engine::testing::TestApp`](../crates/rustx-engine/src/testing.rs) in an ordinary Rust test. Mount a root view with `TestApp::new` or pass a configured engine to `TestApp::from_engine`. The harness sends logical keys, committed text, pointer clicks and drags, and wheel events through the engine and runs frames between input steps. Query nodes by their RustX IDs to check focus, layout bounds, values, canvas state, and shared semantics.
 
 The [lab scenarios](../examples/lab/src/lib.rs) exercise object lookup and editing, the Scene commands palette, and keyed component reorder. Run them with `cargo test -p rustx-lab --lib --locked`. The harness runs without a window or browser. Use platform replays for OS input, rendering, and assistive-technology behavior.
 
@@ -58,6 +58,8 @@ The [lab scenarios](../examples/lab/src/lib.rs) exercise object lookup and editi
 | `#/applications` | Forms, editing, interaction, and nested Workspace shortcuts |
 | `#/people` | Local sample, remote API, and request states |
 | `#/engine` | Drawing board, object lookup by ID, scene command palette, layout, text, and virtual lists |
+| `#/data` | 10,000-record virtual table with team filtering, ID lookup, and inline name editing |
+| `#/telemetry` | Four live channels, bounded sample history, and keyboard-accessible chart and feed controls |
 | `#/lab` | Keyed identity and reactive scopes |
 | `#/store` | External-store snapshots |
 | `#/playground` | RustX source examples and optional local compilation |
@@ -67,5 +69,9 @@ The [lab scenarios](../examples/lab/src/lib.rs) exercise object lookup and editi
 On the Engine drawing board, focus the canvas or a board button and press **J** or **L** to pan, **Z** to zoom, **R** to reset the camera, or **K** to open Scene commands. Type to filter the palette, then use Tab and Enter to run a command. Escape closes the palette and returns focus to its opener.
 
 Enter an **Object ID** and press Enter to select it. Drag **Pin selected object** to **Drop selected object here**, or activate **Pin selected object** with Enter.
+
+In the data workspace, filter by `Team 03` and enter `5004` in **Go to record ID** to scroll to that row. Focus its name field and press **F2** to reverse the ID order while keeping the draft and selection. Press Enter to apply the edit or Escape to restore the last applied name. Wait for the storage status to confirm the save. Edits then survive a restart in the same browser profile and origin or the same native storage directory. If a save fails, the changes stay in the app and **Retry saving edits** writes the latest version. With storage unavailable at startup, edits last until you close the app.
+
+Live telemetry starts a 60-second local feed when you open the route. Drag the chart or use **Show earlier samples** to pan. Use **Query controls** to change the dataset. Pause freezes the latest values, and Resume jumps to the current sample. The four channel readouts expose the latest values as text.
 
 The isolated compiler runs locally on supported hosts. The ordinary demo can run without it. For editor support, install rust-analyzer and run `npm run package:editor` to build the optional VS Code extension. Native IME, human screen-reader use, and physical mobile coverage still require verification. The browser and native speed goals have their own evidence requirements. [Vision implementation guide](VISION_IMPLEMENTATION.md)

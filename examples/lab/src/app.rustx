@@ -734,6 +734,8 @@ pub fn App(cx: Scope) -> View {
             ("/playground".into(), 6),
             ("/capabilities".into(), 7),
             ("/store".into(), 8),
+            ("/data".into(), 9),
+            ("/telemetry".into(), 10),
         ],
     )
     .expect("route configuration");
@@ -742,6 +744,8 @@ pub fn App(cx: Scope) -> View {
             8 => "/store",
             3 => "/engine",
             4 => "/applications",
+            9 => "/data",
+            10 => "/telemetry",
             _ => "/",
         };
         let _ = router.navigate(path, true);
@@ -759,11 +763,14 @@ pub fn App(cx: Scope) -> View {
     let vr = router.clone();
     let ar = router.clone();
     let cr = router.clone();
+    let tr = router.clone();
     let h = page.clone();
     let p = page.clone();
     let l = page.clone();
     let v = page.clone();
     let a = page.clone();
+    let d = page.clone();
+    let t = page.clone();
     rustx! {
         <Column
             style={
@@ -848,9 +855,35 @@ pub fn App(cx: Scope) -> View {
                 >
                     { "Applications" }
                 </Button>
+                <Button
+                    id="nav-data"
+                    style={ secondary() }
+                    on_click={
+                        move |_| {
+                            let _ = d.set(9);
+                            let _ = router.navigate("/data", false);
+                        }
+                    }
+                >
+                    "Data workspace"
+                </Button>
+                <Button
+                    id="nav-telemetry"
+                    style={ secondary() }
+                    on_click={
+                        move |_| {
+                            let _ = t.set(10);
+                            let _ = tr.navigate("/telemetry", false);
+                        }
+                    }
+                >
+                    "Live telemetry"
+                </Button>
             </Row>
             {
                 move || match page.get() {
+                    10 => Node::component("Telemetry", crate::telemetry::application),
+                    9 => Node::component("DataWorkspace", crate::data_workspace::application),
                     8 => Node::component("ExternalStore", crate::store::application),
                     7 => Node::component("Capabilities", crate::capabilities::application),
                     6 => Node::component("Playground", crate::playground::application),
@@ -875,6 +908,8 @@ pub fn App(cx: Scope) -> View {
 }
 pub fn root(cx: Scope, http: HttpClient) -> View {
     cx.provide(http);
+    let services = cx.context::<ServiceClient>().expect("app services");
+    cx.provide(crate::data_workspace::RecordStore::new(&cx, services));
     rustx! {
         <App />
     }

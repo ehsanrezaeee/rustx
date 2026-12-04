@@ -1,0 +1,473 @@
+use rustx::prelude::*;
+use std::{collections::BTreeMap, rc::Rc};
+
+const RECORDS: usize = 10_000;
+const TEAMS: usize = 20;
+const STORAGE_KEY: &str = "rustx-data-record-edits";
+const STORAGE_VERSION: u32 = 1;
+type Names = Rc<BTreeMap<usize, String>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageState {
+    Unopened,
+    Loading,
+    Ready,
+    Local,
+    Saving,
+    ReadFailed,
+    SaveFailed,
+    TooLarge,
+}
+
+impl StorageState {
+    fn shows_table(self) -> bool {
+        !matches!(self, Self::Unopened | Self::Loading | Self::ReadFailed)
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unopened | Self::Loading => "Loading saved edits…",
+            Self::Ready => "Edits saved on this device.",
+            Self::Local => "Storage unavailable. Edits last until you close the app.",
+            Self::Saving => "Saving edits…",
+            Self::ReadFailed => "Could not load saved edits. Retry to open the table.",
+            Self::SaveFailed => "Could not save edits. Your changes are still available to retry.",
+            Self::TooLarge => "The saved data exceeds the storage limit. Shorten edited names or restore original names, then retry.",
+        }
+    }
+}
+
+/// One storage session per app, so a write can finish after leaving the route.
+#[derive(Clone)]
+pub(crate) struct RecordStore {
+    owner: Scope,
+    services: ServiceClient,
+    names: Signal<Names>,
+    state: Signal<StorageState>,
+}
+
+impl RecordStore {
+    pub(crate) fn new(owner: &Scope, services: ServiceClient) -> Self {
+        Self {
+            owner: owner.clone(),
+            services,
+            names: owner.signal(Rc::default()),
+            state: owner.signal(StorageState::Unopened),
+        }
+    }
+
+    fn open(&self) {
+        if self.state.get() == StorageState::Unopened {
+            self.load();
+        }
+    }
+
+    fn load(&self) {
+        let _ = self.state.set(StorageState::Loading);
+        let store = self.clone();
+        if let Err(error) = self.services.call(
+            &self.owner,
+            ServiceOperation::StorageGet {
+                key: STORAGE_KEY.into(),
+            },
+            move |result| store.finish_load(result),
+        ) {
+            self.finish_load(Err(error));
+        }
+    }
+
+    fn finish_load(&self, result: Result<ServiceValue, ServiceError>) {
+        let state = match result {
+            Ok(ServiceValue::Missing) => StorageState::Ready,
+            Ok(ServiceValue::Storage {
+                version: STORAGE_VERSION,
+                value,
+            }) => match serde_json::from_str::<BTreeMap<usize, String>>(&value) {
+                Ok(mut names)
+                    if names.iter().all(|(id, name)| {
+                        (1..=RECORDS).contains(id) && !name.trim().is_empty()
+                    }) =>
+                {
+                    names.retain(|id, name| *name != original_name(*id));
+                    let _ = self.names.set(Rc::new(names));
+                    StorageState::Ready
+                }
+                _ => StorageState::ReadFailed,
+            },
+            Err(ServiceError::Unavailable | ServiceError::Denied) => StorageState::Local,
+            _ => StorageState::ReadFailed,
+        };
+        let _ = self.state.set(state);
+    }
+
+    fn name(&self, id: usize) -> String {
+        self.names
+            .get()
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| original_name(id))
+    }
+
+    fn commit(&self, id: usize, name: String) -> bool {
+        let current = self.names.get();
+        let original = original_name(id);
+        let previous = current.get(&id);
+        if previous.map_or(original.as_str(), String::as_str) == name {
+            return true;
+        }
+        let bytes = current.values().map(String::len).sum::<usize>()
+            - previous.map_or(0, String::len)
+            + if name == original { 0 } else { name.len() };
+        if bytes > MAX_SERVICE_BYTES {
+            return false;
+        }
+        drop(current);
+        let _ = self.names.update(|names| {
+            let names = Rc::make_mut(names);
+            if name == original {
+                names.remove(&id);
+            } else {
+                names.insert(id, name);
+            }
+        });
+        if self.state.get() == StorageState::Ready {
+            self.write();
+        }
+        true
+    }
+
+    fn retry(&self) {
+        match self.state.get() {
+            StorageState::ReadFailed => self.load(),
+            StorageState::SaveFailed | StorageState::TooLarge => self.write(),
+            _ => {}
+        }
+    }
+
+    fn write(&self) {
+        let sent = self.names.get();
+        let value = serde_json::to_string(sent.as_ref()).expect("serialize record names");
+        if value.len() > MAX_SERVICE_BYTES {
+            let _ = self.state.set(StorageState::TooLarge);
+            return;
+        }
+        let _ = self.state.set(StorageState::Saving);
+        let store = self.clone();
+        if let Err(error) = self.services.call(
+            &self.owner,
+            ServiceOperation::StorageSet {
+                key: STORAGE_KEY.into(),
+                version: STORAGE_VERSION,
+                value,
+            },
+            move |result| {
+                if matches!(result, Ok(ServiceValue::Unit)) {
+                    if store.names.get() == sent {
+                        let _ = store.state.set(StorageState::Ready);
+                    } else {
+                        store.write();
+                    }
+                } else {
+                    store.fail_write(result.err());
+                }
+            },
+        ) {
+            self.fail_write(Some(error));
+        }
+    }
+
+    fn fail_write(&self, error: Option<ServiceError>) {
+        let _ = self.state.set(match error {
+            Some(ServiceError::TooLarge | ServiceError::Quota) => StorageState::TooLarge,
+            _ => StorageState::SaveFailed,
+        });
+    }
+}
+
+fn original_name(id: usize) -> String {
+    format!("Record {id:05}")
+}
+
+fn team(id: usize) -> usize {
+    (id - 1) % TEAMS
+}
+
+fn result_ids(query: &str, descending: bool) -> Vec<usize> {
+    let query = query.trim().to_ascii_lowercase();
+    let matches =
+        std::array::from_fn::<_, TEAMS, _>(|team| format!("team {team:02}").contains(&query));
+    let mut ids: Vec<_> = (1..=RECORDS).filter(|id| matches[team(*id)]).collect();
+    if descending {
+        ids.reverse();
+    }
+    ids
+}
+
+#[derive(Clone)]
+struct Workspace {
+    table: VirtualTableState<usize>,
+    query: Signal<String>,
+    descending: Signal<bool>,
+    records: RecordStore,
+    status: Signal<String>,
+}
+
+impl Workspace {
+    fn filter(&self, query: String) {
+        self.table
+            .replace_rows(result_ids(&query, self.descending.get()), false);
+        let _ = self.query.set(query);
+        let _ = self.status.set(String::new());
+    }
+
+    fn reverse(&self) {
+        let descending = !self.descending.get();
+        self.table
+            .replace_rows(result_ids(&self.query.get(), descending), true);
+        let _ = self.descending.set(descending);
+        let _ = self.status.set(if descending {
+            "Records sorted by ID, descending.".into()
+        } else {
+            "Records sorted by ID, ascending.".into()
+        });
+    }
+
+    fn save(&self, id: usize, name: String) -> bool {
+        let accepted = self.records.commit(id, name);
+        let _ = self.status.set(if accepted {
+            format!("Updated record {id:05}.")
+        } else {
+            "The edited names exceed the storage limit. Shorten this name and try again.".into()
+        });
+        accepted
+    }
+}
+
+fn action() -> Style {
+    Style::row()
+        .padding(10.)
+        .radius(6.)
+        .background_token(ColorToken::Accent)
+        .color_token(ColorToken::Background)
+}
+
+fn record_row(id: usize, workspace: Workspace) -> View {
+    let editor = Node::component("RecordNameEditor", move |cx| {
+        let workspace = workspace.clone();
+        let editor = Editor::new(workspace.records.name(id));
+        let invalid = cx.signal(false);
+        dynamic(move || {
+            let editor_for_key = editor.clone();
+            let workspace = workspace.clone();
+            let invalid_for_key = invalid.clone();
+            let invalid_for_input = invalid.clone();
+            Node::widget(Widget::TextInput)
+                .id(format!("record-name-{id}"))
+                .label(format!("Name for record {id:05}"))
+                .style(
+                    Style::row()
+                        .padding(7.)
+                        .shrink(1.)
+                        .min_width(0.)
+                        .border(1., if invalid.get() { 0xf2ab70 } else { 0x52647b }),
+                )
+                .invalid(invalid.get())
+                .editing(editor.clone())
+                .on_input(move |_| {
+                    if invalid_for_input.get() {
+                        let _ = invalid_for_input.set(false);
+                    }
+                })
+                .on_key_down(move |event| {
+                    if event.data.composing {
+                        return;
+                    }
+                    match event.data.key.as_str() {
+                        "F2" => workspace.reverse(),
+                        "Enter" => {
+                            let name = editor_for_key.value();
+                            if name.trim().is_empty() {
+                                let _ = invalid_for_key.set(true);
+                                let _ = workspace
+                                    .status
+                                    .set(format!("Enter a name for record {id:05}."));
+                            } else {
+                                let _ = invalid_for_key.set(!workspace.save(id, name));
+                            }
+                        }
+                        "Escape" => {
+                            let _ = editor_for_key.set_value(workspace.records.name(id));
+                            let _ = invalid_for_key.set(false);
+                            let _ = workspace
+                                .status
+                                .set(format!("Discarded the draft for record {id:05}."));
+                        }
+                        _ => return,
+                    }
+                    event.prevent_default();
+                })
+        })
+    });
+    let cell = |text, width| {
+        Node::widget(Widget::TableCell)
+            .style(Style::column().width(width).shrink(0.).padding(5.))
+            .children(vec![Node::text(text).style(Style::column().font_size(14.))])
+    };
+    Node::widget(Widget::TableRow)
+        .label(format!("Record {id:05}"))
+        .style(
+            Style::row()
+                .gap(6.)
+                .padding(4.)
+                .background_token(ColorToken::Surface)
+                .color_token(ColorToken::Text),
+        )
+        .children(vec![
+            cell(format!("{id:05}"), 58.),
+            cell(format!("Team {:02}", team(id)), 74.),
+            Node::widget(Widget::TableCell)
+                .style(Style::column().grow(1.).min_width(0.))
+                .children(vec![editor]),
+        ])
+}
+
+pub fn application(cx: Scope) -> View {
+    let records = cx.context::<RecordStore>().expect("app record storage");
+    records.open();
+    let state = Workspace {
+        table: VirtualTableState::new(&cx, result_ids("", false), 44., 264.),
+        query: cx.signal(String::new()),
+        descending: cx.signal(false),
+        records: records.clone(),
+        status: cx.signal(String::new()),
+    };
+    let filter = state.clone();
+    let sort = state.clone();
+    let order = state.descending.clone();
+    let count = state.table.clone();
+    let status = state.status.clone();
+    let saved = records.names.clone();
+    let storage_state = records.state.clone();
+    let show_table = {
+        let storage_state = storage_state.clone();
+        cx.memo(move || storage_state.get().shows_table())
+    };
+    let storage_message = storage_state.clone();
+    let retry = dynamic(move || {
+        let label = match storage_state.get() {
+            StorageState::ReadFailed => "Retry loading saved edits",
+            StorageState::SaveFailed | StorageState::TooLarge => "Retry saving edits",
+            _ => return Node::fragment(vec![]),
+        };
+        let records = records.clone();
+        Node::widget(Widget::Button)
+            .id("records-retry")
+            .style(action())
+            .on_click(move |_| records.retry())
+            .children(vec![Node::text(label)])
+    });
+    let jump_value = cx.signal(String::new());
+    let jump_input = jump_value.clone();
+    let jump = {
+        let table = state.table.clone();
+        let status = state.status.clone();
+        move |event: Event| {
+            if event.data.key != "Enter" || event.data.composing {
+                return;
+            }
+            event.prevent_default();
+            if jump_value
+                .get()
+                .trim()
+                .parse::<usize>()
+                .is_ok_and(|id| table.reveal(&id))
+            {
+                let _ = status.set("Record brought into view.".into());
+            } else {
+                let _ = status.set("Enter an ID in the current results.".into());
+            }
+        }
+    };
+    let table = virtual_table(
+        state.table.clone(),
+        "records-table",
+        "Record results",
+        move |id| record_row(id, state.clone()),
+    );
+
+    rustx! {
+        <Column style={ Style::column().gap(14.).color_token(ColorToken::Text) }>
+            <Heading style={ Style::column().font_size(28.) }>
+                "Data workspace"
+            </Heading>
+            <Row style={ Style::row().gap(12.).wrap() }>
+                <Column style={ Style::column().width(180.).gap(4.) }>
+                    <Label id="records-filter-label">
+                        "Filter by team"
+                    </Label>
+                    <TextInput
+                        id="records-filter"
+                        labelled_by="records-filter-label"
+                        on_input={ move |event| filter.filter(event.value) }
+                    />
+                </Column>
+                <Column style={ Style::column().width(160.).gap(4.) }>
+                    <Label id="records-jump-label">
+                        "Go to record ID"
+                    </Label>
+                    <TextInput
+                        id="records-jump"
+                        labelled_by="records-jump-label"
+                        on_input={
+                            move |event| {
+                                let _ = jump_input.set(event.value);
+                            }
+                        }
+                        on_key_down={ jump }
+                    />
+                </Column>
+                <Button id="records-order" style={ action() } on_click={ move |_| sort.reverse() }>
+                    {
+                        move || {
+                            if order.get() {
+                                "ID descending · Reverse order"
+                            } else {
+                                "ID ascending · Reverse order"
+                            }
+                        }
+                    }
+                </Button>
+            </Row>
+            <Text id="records-count" live="polite">
+                { move || format!("{} results", count.row_count()) }
+            </Text>
+            <Text>
+                "Edit a name and press Enter to save or Escape to discard. Press F2 in a name field to reverse the order and keep editing."
+            </Text>
+            <Text id="records-storage" live="polite">
+                { move || storage_message.get().message() }
+            </Text>
+            { retry }
+            {
+                move || {
+                    if show_table.get() {
+                        table.clone()
+                    } else {
+                        Node::fragment(vec![])
+                    }
+                }
+            }
+            <Text id="records-saved">
+                {
+                    move || match saved.get().len() {
+                        1 => "1 changed record".into(),
+                        count => format!("{count} changed records"),
+                    }
+                }
+            </Text>
+            <Text id="records-status" live="polite">
+                { move || status.get() }
+            </Text>
+        </Column>
+    }
+}

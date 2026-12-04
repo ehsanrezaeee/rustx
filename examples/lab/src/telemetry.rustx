@@ -1,0 +1,619 @@
+use rustx::drawing::{Bounds, CanvasEvent, CanvasScene, DrawShape, PathSegment, Primitive};
+use rustx::prelude::*;
+use rustx_engine::vello::kurbo::{self, BezPath, PathEl, Stroke, StrokeOpts};
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
+
+const HISTORY: usize = 600;
+const STEP_MS: u64 = 50;
+const SESSION_MS: u64 = 60_000;
+const WIDTH: u64 = 300;
+const CHART_WIDTH: f64 = WIDTH as f64 + 6.;
+const HEIGHT: f64 = 184.;
+const BACKGROUND: u32 = 0x101c2c;
+const CHANNELS: [u32; 4] = [0x64b5f6, 0xb5f36b, 0xf2ab70, 0xde9eff];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Running,
+    Paused,
+    Stopped,
+    Unavailable,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Feed running",
+            Self::Paused => "Feed paused",
+            Self::Stopped => "Feed stopped",
+            Self::Unavailable => "Feed timer unavailable",
+        }
+    }
+
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+}
+
+#[derive(Clone)]
+struct Feed {
+    mode: Mode,
+    query: u8,
+    history: Rc<VecDeque<u64>>,
+}
+
+impl Feed {
+    fn new() -> Self {
+        Self {
+            mode: Mode::Running,
+            query: 0,
+            history: Rc::new((0..HISTORY as u64).collect()),
+        }
+    }
+
+    fn latest(&self) -> u64 {
+        *self.history.back().expect("seeded telemetry history")
+    }
+
+    fn switch_query(&mut self, query: u8) {
+        self.query = query;
+        let latest = self.latest();
+        self.history = Rc::new((latest + 1 - HISTORY as u64..=latest).collect());
+    }
+
+    fn advance(&mut self, elapsed: u64) {
+        if self.mode == Mode::Running {
+            let index = HISTORY as u64 - 1 + elapsed.min(SESSION_MS) / STEP_MS;
+            if index > self.latest() {
+                let history = Rc::make_mut(&mut self.history);
+                history.pop_front();
+                history.push_back(index);
+            }
+        }
+        if elapsed >= SESSION_MS {
+            self.mode = Mode::Stopped;
+        }
+    }
+
+    fn next_deadline(&self) -> u64 {
+        match self.mode {
+            Mode::Running => ((self.latest() + 2 - HISTORY as u64) * STEP_MS).min(SESSION_MS),
+            _ => SESSION_MS,
+        }
+    }
+}
+
+type Clock = Rc<dyn Fn() -> u64>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clock() -> Clock {
+    let start = std::time::Instant::now();
+    Rc::new(move || start.elapsed().as_millis() as u64)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clock() -> Clock {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = performance, js_name = now)]
+        fn performance_now() -> f64;
+    }
+
+    let start = performance_now();
+    Rc::new(move || (performance_now() - start) as u64)
+}
+
+#[derive(Clone)]
+struct Session {
+    owner: Scope,
+    services: ServiceClient,
+    feed: Signal<Feed>,
+    elapsed: Clock,
+    timer: Rc<Cell<Option<u64>>>,
+}
+
+impl Session {
+    fn cancel_timer(&self) {
+        if let Some(id) = self.timer.take() {
+            self.services.cancel(id);
+        }
+    }
+
+    fn schedule(&self) {
+        let feed = self.feed.get();
+        if !feed.mode.active() {
+            return;
+        }
+        let delay = feed.next_deadline().saturating_sub((self.elapsed)()).max(1);
+        let session = self.clone();
+        let reply = self.services.call(
+            &self.owner,
+            ServiceOperation::Timer {
+                delay_ms: delay as u32,
+            },
+            move |result| {
+                session.timer.set(None);
+                match result {
+                    Ok(ServiceValue::Unit) => {
+                        let elapsed = (session.elapsed)();
+                        if elapsed >= session.feed.get().next_deadline() {
+                            let _ = session.feed.update(|feed| feed.advance(elapsed));
+                        }
+                        session.schedule();
+                    }
+                    _ => session.set_unavailable(),
+                }
+            },
+        );
+        match reply {
+            Ok(id) => self.timer.set(Some(id)),
+            Err(_) => self.set_unavailable(),
+        }
+    }
+
+    fn set_unavailable(&self) {
+        let _ = self.feed.update(|feed| feed.mode = Mode::Unavailable);
+    }
+
+    fn toggle_pause(&self) {
+        self.cancel_timer();
+        let elapsed = (self.elapsed)();
+        let _ = self.feed.update(|feed| {
+            feed.mode = match feed.mode {
+                Mode::Running => Mode::Paused,
+                Mode::Paused => Mode::Running,
+                mode => mode,
+            };
+            feed.advance(elapsed);
+        });
+        self.schedule();
+    }
+
+    fn select_query(&self, query: u8) {
+        if self.feed.get().query != query {
+            // The pending completion belongs to the old selection. Cancelling its
+            // service ID also rejects a completion already in transit.
+            self.cancel_timer();
+            let elapsed = (self.elapsed)();
+            let _ = self.feed.update(|feed| {
+                if feed.mode.active() {
+                    feed.advance(elapsed);
+                }
+                feed.switch_query(query);
+            });
+            self.schedule();
+        }
+    }
+
+    fn stop(&self) {
+        self.cancel_timer();
+        let _ = self.feed.update(|feed| feed.mode = Mode::Stopped);
+    }
+}
+
+fn value(index: u64, channel: usize, query: u8) -> i32 {
+    ((17 * index + 31 * channel as u64 + 19 * u64::from(query)) % 200) as i32 - 100
+}
+
+fn chart(feed: &Feed, pan: u64) -> Rc<CanvasScene> {
+    let last = feed.latest() - pan;
+    let first = last + 1 - WIDTH;
+    let bounds = Bounds::new(0., 0., CHART_WIDTH, HEIGHT);
+    let mut shapes = [10., HEIGHT / 2., HEIGHT - 10.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, y)| {
+            let mut line =
+                DrawShape::rect(i as u64 + 1, Bounds::new(0., y, CHART_WIDTH, 1.), 0x364861);
+            line.primitive = Primitive::Rect { radius: 0. };
+            line
+        })
+        .collect::<Vec<_>>();
+    for (channel, color) in CHANNELS.into_iter().enumerate() {
+        let mut path = BezPath::new();
+        let mut previous = None;
+        for index in feed
+            .history
+            .iter()
+            .copied()
+            .filter(|index| (first..=last).contains(index))
+        {
+            let x = 3. + (index - first) as f64;
+            let y = HEIGHT / 2.
+                - f64::from(value(index, channel, feed.query)) * (HEIGHT / 2. - 10.) / 100.;
+            if previous.is_some_and(|previous| previous + 1 == index) {
+                path.line_to((x, y));
+            } else {
+                path.move_to((x - 0.4, y));
+                path.line_to((x, y));
+            }
+            previous = Some(index);
+        }
+        let outline = kurbo::stroke(
+            path.elements().iter().copied(),
+            &Stroke::new(1.25),
+            &StrokeOpts::default(),
+            0.1,
+        );
+        if outline.elements().is_empty() {
+            continue;
+        }
+        let segments = outline
+            .elements()
+            .iter()
+            .map(|el| match *el {
+                PathEl::MoveTo(p) => PathSegment::Move(p.x, p.y),
+                PathEl::LineTo(p) => PathSegment::Line(p.x, p.y),
+                PathEl::QuadTo(a, b) => PathSegment::Quad(a.x, a.y, b.x, b.y),
+                PathEl::CurveTo(a, b, c) => PathSegment::Cubic(a.x, a.y, b.x, b.y, c.x, c.y),
+                PathEl::ClosePath => PathSegment::Close,
+            })
+            .collect();
+        shapes.push(DrawShape {
+            id: channel as u64 + 4,
+            bounds,
+            fill: color,
+            primitive: Primitive::Path {
+                segments,
+                stroke: None,
+            },
+            transform: Default::default(),
+        });
+    }
+    Rc::new(CanvasScene::new(shapes).expect("bounded telemetry chart"))
+}
+
+fn action() -> Style {
+    Style::row()
+        .padding(10.)
+        .radius(6.)
+        .background_token(ColorToken::Surface)
+}
+
+pub fn application(cx: Scope) -> View {
+    let services = cx.context::<ServiceClient>().unwrap();
+    let elapsed = clock();
+    workspace(cx, services, elapsed)
+}
+
+fn workspace(cx: Scope, services: ServiceClient, elapsed: Clock) -> View {
+    let feed = cx.signal(Feed::new());
+    let pan = cx.signal(0_u64);
+    let session = Session {
+        owner: cx.clone(),
+        services,
+        feed: feed.clone(),
+        elapsed,
+        timer: Rc::new(Cell::new(None)),
+    };
+    session.schedule();
+
+    let mode = {
+        let feed = feed.clone();
+        cx.memo(move || feed.get().mode)
+    };
+    let status = mode.clone();
+    let current = feed.clone();
+    let mode_controls = {
+        let session = session.clone();
+        dynamic(move || {
+            let mode = mode.get();
+            let pause = session.clone();
+            let stop = session.clone();
+            rustx! {
+                <Row style={ Style::row().gap(8.).wrap() }>
+                    <Button
+                        id="telemetry-pause"
+                        style={ action() }
+                        disabled={ !mode.active() }
+                        on_click={ move |_| pause.toggle_pause() }
+                    >
+                        {
+                            if mode == Mode::Paused {
+                                "Resume"
+                            } else {
+                                "Pause"
+                            }
+                        }
+                    </Button>
+                    <Button
+                        id="telemetry-stop"
+                        style={ action() }
+                        disabled={ !mode.active() }
+                        on_click={ move |_| stop.stop() }
+                    >
+                        "Stop"
+                    </Button>
+                </Row>
+            }
+        })
+    };
+    let query_buttons = {
+        let open = cx.signal(false);
+        dynamic(move || {
+            let is_open = open.get();
+            let toggle = open.clone();
+            let mut controls = vec![Node::widget(Widget::Button)
+                .id("telemetry-query-controls")
+                .expanded(is_open)
+                .style(action())
+                .on_click(move |_| {
+                    let _ = toggle.set(!is_open);
+                })
+                .children(vec![Node::text("Query controls")])];
+            if is_open {
+                controls.extend((0..=1).map(|query| {
+                    let session = session.clone();
+                    Node::widget(Widget::Button)
+                        .id(format!("telemetry-query-{query}"))
+                        .style(action())
+                        .on_click(move |_| session.select_query(query))
+                        .children(vec![Node::text(format!("Query {query}"))])
+                }));
+            }
+            Node::new(Kind::Div)
+                .style(Style::row().gap(8.).wrap())
+                .children(controls)
+        })
+    };
+    let older = pan.clone();
+    let reset = pan.clone();
+    let window_feed = feed.clone();
+    let window_pan = pan.clone();
+    let chart_node = {
+        let feed = feed.clone();
+        dynamic(move || {
+            let pan_gesture = pan.clone();
+            Node::new(Kind::Canvas)
+                .id("telemetry-chart")
+                .label("Four-channel telemetry chart")
+                .style(
+                    Style::column()
+                        .width(CHART_WIDTH as f32)
+                        .height(HEIGHT as f32)
+                        .background(BACKGROUND)
+                        .clip(),
+                )
+                .drawing(chart(&feed.get(), pan.get()))
+                .on_canvas(move |event| {
+                    if let CanvasEvent::Pan { dx, .. } = event {
+                        let _ = pan_gesture.update(|pan| {
+                            *pan = (*pan as f64 + dx)
+                                .round()
+                                .clamp(0., (HISTORY as u64 - WIDTH) as f64)
+                                as u64
+                        });
+                    }
+                })
+        })
+    };
+    let legend = (0..CHANNELS.len())
+        .map(|channel| {
+            let feed = feed.clone();
+            dynamic(move || {
+                let feed = feed.get();
+                Node::new(Kind::Div)
+                    .style(Style::row().gap(8.).align(Align::Center))
+                    .children(vec![
+                        Node::new(Kind::Div).style(
+                            Style::column()
+                                .width(10.)
+                                .height(10.)
+                                .background(CHANNELS[channel]),
+                        ),
+                        Node::text(format!(
+                            "Channel {}: {}",
+                            channel + 1,
+                            value(feed.latest(), channel, feed.query)
+                        ))
+                        .id(format!("telemetry-channel-{channel}")),
+                    ])
+            })
+        })
+        .collect();
+    let legend = Node::new(Kind::Div)
+        .style(Style::row().wrap().gap(14.))
+        .children(legend);
+
+    rustx! {
+        <Column style={ Style::column().gap(14.).color_token(ColorToken::Text) }>
+            <Heading style={ Style::column().font_size(28.) }>
+                "Live telemetry"
+            </Heading>
+            <Text id="telemetry-status" live="polite">
+                { move || status.get().label() }
+            </Text>
+            <Row style={ Style::row().gap(8.).wrap() }>
+                { mode_controls }
+                { query_buttons }
+            </Row>
+            <Text id="telemetry-latest">
+                {
+                    move || {
+                        let feed = current.get();
+                        format!("Query {} · latest sample {}", feed.query, feed.latest())
+                    }
+                }
+            </Text>
+            { legend }
+            <Row style={ Style::row().gap(8.).wrap() }>
+                <Button
+                    id="telemetry-pan"
+                    style={ action() }
+                    on_click={
+                        move |_| {
+                            let _ = older.update(|pan| *pan = (*pan + 120).min(HISTORY as u64 - WIDTH));
+                        }
+                    }
+                >
+                    "Show earlier samples"
+                </Button>
+                <Button
+                    id="telemetry-follow"
+                    style={ action() }
+                    on_click={
+                        move |_| {
+                            let _ = reset.set(0);
+                        }
+                    }
+                >
+                    "Show latest samples"
+                </Button>
+            </Row>
+            <Text id="telemetry-window">
+                {
+                    move || {
+                        let offset = window_pan.get();
+                        let last = window_feed.get().latest() - offset;
+                        format!(
+                            "Chart samples {}–{} · offset {offset} px",
+                            last + 1 - WIDTH,
+                            last
+                        )
+                    }
+                }
+            </Text>
+            { chart_node }
+        </Column>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustx_engine::testing::TestApp;
+
+    #[test]
+    fn telemetry_workspace_runs_the_reference_session() {
+        let services = ServiceClient::default();
+        let elapsed = Rc::new(Cell::new(0));
+        let mut app = TestApp::new((960., 760.), {
+            let services = services.clone();
+            let elapsed = elapsed.clone();
+            move |cx| {
+                let show = cx.signal(true);
+                let body = show.clone();
+                let services = services.clone();
+                let elapsed = elapsed.clone();
+                Node::new(Kind::Div).children(vec![
+                    Node::widget(Widget::Button).id("leave").on_click(move |_| {
+                        let _ = show.update(|shown| *shown = !*shown);
+                    }),
+                    dynamic(move || {
+                        if body.get() {
+                            let services = services.clone();
+                            let elapsed = elapsed.clone();
+                            Node::component("TelemetryFixture", move |cx| {
+                                let elapsed = elapsed.clone();
+                                workspace(cx, services.clone(), Rc::new(move || elapsed.get()))
+                            })
+                        } else {
+                            Node::text("Another route")
+                        }
+                    }),
+                ])
+            }
+        });
+        let activate = |app: &mut TestApp, id| {
+            assert!(app.focus(id), "{id}");
+            assert!(app.press_key("Enter"), "{id}");
+        };
+        let label = |app: &TestApp, id| app.semantics().find(id).unwrap().label.clone();
+        let timer = |delay| {
+            let commands = services.drain();
+            let timers: Vec<_> = commands.iter().filter(|cmd| {
+                matches!(cmd.operation, ServiceOperation::Timer { delay_ms } if delay_ms == delay)
+            }).collect();
+            assert_eq!(timers.len(), 1, "{commands:?}");
+            assert_eq!(services.pending(), 1);
+            timers[0].id
+        };
+        let complete = |id| services.complete(SERVICE_VERSION, id, Ok(ServiceValue::Unit));
+        let tick = |app: &mut TestApp, id, ms| {
+            elapsed.set(ms);
+            assert!(complete(id));
+            app.update();
+        };
+        let latest = |app: &TestApp| label(app, "telemetry-latest");
+        let chart = app.snapshot();
+        assert_eq!(
+            chart
+                .find("telemetry-chart")
+                .unwrap()
+                .drawing
+                .as_ref()
+                .unwrap()
+                .len(),
+            7
+        );
+        assert_eq!(latest(&app), "Query 0 · latest sample 599");
+        tick(&mut app, timer(50), 10_000);
+        activate(&mut app, "telemetry-pan");
+        assert_eq!(
+            label(&app, "telemetry-window"),
+            "Chart samples 380–679 · offset 120 px"
+        );
+
+        tick(&mut app, timer(50), 20_000);
+        let stale = timer(50);
+        activate(&mut app, "telemetry-query-controls");
+        activate(&mut app, "telemetry-query-1");
+        assert!(!complete(stale));
+        assert_eq!(latest(&app), "Query 1 · latest sample 999");
+        assert_eq!(label(&app, "telemetry-channel-0"), "Channel 1: -98");
+        tick(&mut app, timer(50), 40_000);
+        activate(&mut app, "telemetry-pause");
+        assert_eq!(label(&app, "telemetry-status"), "Feed paused");
+        assert_eq!(latest(&app), "Query 1 · latest sample 1399");
+        let pause_deadline = timer(20_000);
+        elapsed.set(45_000);
+        app.update();
+        assert_eq!(latest(&app), "Query 1 · latest sample 1399");
+        activate(&mut app, "telemetry-pause");
+        assert!(!complete(pause_deadline));
+        assert_eq!(label(&app, "telemetry-status"), "Feed running");
+        assert_eq!(latest(&app), "Query 1 · latest sample 1499");
+        tick(&mut app, timer(50), 60_000);
+        assert_eq!(latest(&app), "Query 1 · latest sample 1799");
+        assert_eq!(label(&app, "telemetry-status"), "Feed stopped");
+        assert_eq!(services.pending(), 0);
+        elapsed.set(65_000);
+        app.update();
+        assert_eq!(latest(&app), "Query 1 · latest sample 1799");
+        activate(&mut app, "telemetry-follow");
+        assert_eq!(
+            label(&app, "telemetry-window"),
+            "Chart samples 1500–1799 · offset 0 px"
+        );
+
+        let mut feed = Feed::new();
+        feed.advance(20_000);
+        feed.switch_query(1);
+        assert_eq!(feed.history.front(), Some(&400));
+        feed.advance(40_000);
+        feed.advance(45_000);
+        assert_eq!(feed.history.len(), HISTORY);
+        assert_eq!(
+            feed.history
+                .iter()
+                .rev()
+                .take(3)
+                .copied()
+                .collect::<Vec<_>>(),
+            [1499, 1399, 999]
+        );
+
+        activate(&mut app, "leave");
+        elapsed.set(0);
+        activate(&mut app, "leave");
+        let unmounted = timer(50);
+        activate(&mut app, "leave");
+        assert_eq!(services.pending(), 0);
+        assert!(!complete(unmounted));
+        assert!(services.drain().into_iter().any(|cmd| {
+            matches!(cmd.operation, ServiceOperation::Cancel { resource } if resource == unmounted)
+        }));
+    }
+}

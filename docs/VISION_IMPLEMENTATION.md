@@ -64,16 +64,56 @@ The `Vxx` IDs belong to this guide. Keep the existing `RP-xxx` milestones in the
 
 **Technical view.** Keep reference data deterministic. Specify the scene size, viewport, visible content, update pattern, and renderer for every run. Track rendering-only workloads separately from interactive ones that include layout, text, input, and semantics. Compare RustX Wasm to plain JavaScript drawing the same output into a canvas. Replay the same workloads with the native executable and the browser on the same desktop machine. Keep standalone benchmark implementations and raw results in ignored validation output.
 
-**Example.** Start with these three workloads and one short startup scenario.
+#### Scene editing
 
-| Workload | Behavior to preserve | What to measure |
+Use the Engine route (`#/engine` on web and `RUSTX_DEMO=engine` on native). Start with a fresh mount and the default camera. The demo has 10,000 rounded rectangles on a 100 × 100 grid. For zero-based index `i`, use ID `i + 1`, position `(60 × (i % 100), 48 × floor(i / 100))`, and size 48 × 34 logical pixels. Repeat fills `#64b5f6`, `#b5f36b`, and `#f2ab70` in that order. Use the existing Engine text, controls, and clipping. The [2,000-shape rendering-only benchmark](ROADMAP.md#first-2000-shape-cpu-benchmark) uses its own seed and event sequence.
+
+1. Enter `12` in **Object ID** and press Enter. The selection reads `Selected object: 12 · x 660, y 0` and the camera starts at `(640, -20)` at 1×.
+2. Activate **Edit selected object** and bring the drawing board into view. Press at board-local `(32, 32)`. Move in four steps of `(+6, +4)` logical pixels and release. Object 12 lands at `(684, 16)`. Press Right Arrow once while the board owns focus. It lands at `(694, 16)`. Object 13 retains its original transform.
+3. With the board focused, press **J**, then **Z**. The camera reads `Camera 552.0, 4.0 · zoom 1.25`. Open **Scene commands** with **K**, type `res`, Tab to **Reset camera**, and press Enter. Verify the default camera and restored board focus. Reopen the palette and use Escape to verify focus restoration again.
+
+The object input keeps its stable ID and **Object ID** accessible name. The palette focuses its named search field, limits Tab to its own controls, and protects the board's shortcuts while open. After the drag, board-local pixel `(75, 60)` is inside the moved object and has the fill `#f2ab70` at scale 1. Check selection and camera state in Rust or the host's semantic projection and check the canvas output separately. V04 owns platform input and assistive-technology coverage. V08 owns the matching interactive Canvas 2D reference and the input-to-presentation baseline.
+
+#### Data workspace
+
+Use the Data workspace (`#/data` on web and `RUSTX_DEMO=data` on native). Its local dataset has 10,000 records with integer IDs 1–10,000, name `Record {id:05}`, and team `Team {((id - 1) % 20):02}`. Use an empty storage profile for the reference run. Start with a fresh mount in ascending ID order and an empty filter.
+
+1. Enter `Team 03` and verify 500 results. Enter `5004` in **Go to record ID** and press Enter to scroll. Verify the row's label, ID, and its 251st position in the filtered table.
+2. Focus that row's name editor, append ` revised`, and select the final character. Press **F2** to reverse the ID order. Verify record 5004 moves to position 250 and retains its identity, draft, selection, and focus. Press Enter to save and clear the filter. Verify that only record 5004 changed.
+3. Repeat filtering and clearing 20 times. The 264-logical-pixel viewport and 44-pixel row height bound the table to 32 mounted rows including overscan and a possible retained focused row. Record memory after the initial ready frame and once the final update settles.
+
+The V03 workspace uses keyed editor identity from V02. V05 persists confirmed edits, retries failed writes, and keeps pending writes alive across route changes. Filter scheduling and multi-instance conflict resolution remain open. V08 owns measurements with equivalent rows, editing, scroll, and semantics. [Data workspace evidence](ROADMAP.md#v05-recoverable-record-edits)
+
+#### Live telemetry
+
+Use Live telemetry (`#/telemetry` on web and `RUSTX_DEMO=telemetry` on native). Start with a fresh mount. The workspace displays four channels and retains 600 accepted sample indices shared across them. It seeds samples 0–599 before the first frame and schedules one sample every 50 ms for 60 seconds. Use integer value `(17 × sample_index + 31 × channel_index + 19 × query_index) % 200 - 100`, with channels 0–3. Begin with query index 0 and retain the same monotonic sample index across the session. A late wake accepts the latest due sample and the chart leaves gaps where indices were skipped.
+
+1. At 10 seconds, activate **Show earlier samples** to pan the chart by 120 logical pixels. At 20 seconds, open **Query controls** and switch to query 1. Seed its 600-sample history ending at the current index using that query's formula. Deliver a delayed query 0 completion after the switch. Verify that it leaves the current history and displayed values intact.
+2. At 40 seconds, pause the feed for five seconds and resume it. The sample index advances with the clock during the pause. Resume at the current index without replaying the skipped samples. Check the visible and accessible paused and running states, the latest accepted sample, and the continued availability of chart controls. At 60 seconds, stop the feed and observe five idle seconds. The chart should stop updating and the keyboard should still reach its controls.
+3. For throughput, repeat the same scenario at 20, 40, 80, and 160 samples per second per channel. If all implementations meet the criteria at 160, report 160 as a lower bound and continue doubling the rate to resolve the comparison. At each rate verify the latest sample at each checkpoint and measure cadence and input latency. Report delivered and coalesced updates.
+
+V03 provides the chart and accessible values. The local feed uses a single scoped timer, a monotonic session clock, and cancellation of pending completions on query changes. V05 owns extending scheduling and delivery to higher rates. V06 owns real stream transport. V08 owns the matched comparison and presentation measurements. [Telemetry evidence](ROADMAP.md#v03-live-telemetry)
+
+#### Open the workspace
+
+Open the Engine route with its local scene and default camera. Start timing immediately before launching the native app or requesting browser navigation. Launch a new native process for every run. For a warm native launch, close the previous run normally and retain its on-disk state. The browser process is open before timing. Use a fresh browser context with empty site storage and HTTP caches for cold runs. Reload in the same context after the first usable frame for warm runs. Record service-worker control and cache state. The first usable frame contains the drawing board and enabled Object ID input, and that input can select object 12. Take the timing at presentation of that frame and confirm readiness with the input afterward. Measure cold and warm time separately, along with peak process memory and transferred bytes on web. V09 owns startup instrumentation and the first comparative startup result.
+
+#### Comparison protocol and thresholds
+
+Use the same physical machine for the native and browser comparison. Start with Apple Silicon macOS and Chromium and repeat on Windows and Linux X11 when those fixtures are available. The interactive desktop reference is 960 × 760 logical pixels at scale 1. Run other pixel ratios as separate configurations with the same physical pixel size across each comparison. Test the narrow interaction separately at 390 × 780. Record the browser version, OS, display refresh rate, renderer, pixel ratio, power mode, and build revision. Run release builds with fixed local data. Run five interleaved trials per implementation and report median, pooled p95, and the range of trial p95 values.
+
+For scene and data runs, warm each implementation with one untimed replay, then time 20 iterations from fresh application state per trial. Use fixed 60 Hz input scheduling for the scripted steps and the same events for all compared implementations. For telemetry, use each 60-second run plus five idle seconds as one trial. For startup, perform 10 cold starts and 10 warm starts per trial and record the OS file cache condition. Include scene preparation and rasterization through pixel readiness in CPU frame work. Count a missed present deadline only for an interval with a visible update due. Measure visible response using presentation timestamps or an external measurement. Report any browser timing proxy separately from presentation results.
+
+| Workload | Primary comparison | Additional evidence |
 | --- | --- | --- |
-| Scene editing | Pan and zoom a scene with 2,000 shapes, drag a selection, and change a small subset of shapes | CPU frame work, presentation cadence, and pointer-to-visible-update latency |
-| Data workspace | Filter and scroll 10,000 rows, edit a visible row, and preserve focus when results reorder | Key-to-visible-update latency, missed frame deadlines, and memory after repeated use |
-| Live telemetry | Update several charts at a fixed rate while the user pans, opens controls, and changes a query | Sustainable update throughput, frame-time tails, input latency under load, and idle work after the feed stops |
-| Open the workspace | Start at the same usable view with local fixed data, then repeat with a warm session | Cold and warm time to the first usable frame, peak memory, and web transfer size |
+| Scene editing | p95 CPU frame work and p95 pointer-to-presentation latency during drag | Missed 60 Hz present deadlines and matching geometry and pixels |
+| Data workspace | p95 key-to-presentation latency during filter and edit | Missed 60 Hz present deadlines, settled memory, and mounted row count |
+| Live telemetry | Maximum sustained sample rate while p95 input-to-presentation latency stays at or below 33.3 ms and missed 60 Hz deadlines stay below 1% | p95 frame time, delivered and coalesced sample counts, and idle redraws |
+| Open the workspace | p95 cold and warm time to the first usable frame | Peak memory, web transfer bytes, and observed input readiness |
 
-**Exit.** The roadmap lists the reference workloads, current demo entry points, and the first missing feature or measurement for each. An agent can reproduce a workload using its fixed data, interaction sequence, quality checks, and performance metrics.
+For web, the RustX p95 time target is within 5% of the optimized JavaScript canvas reference, with a 0.10 ms minimum tolerance for CPU frame timing. The web throughput target is at least 95% of the reference. For native, the CPU frame target is at most 50% of the faster browser result. The native input latency target is at most 75% of the faster browser result, or at least 1.5× its sustained rate when both are limited by the display. For startup, the native p95 target is at most 75% of the faster browser result for cold and warm runs separately. Treat overlapping trial p95 ranges near a threshold as inconclusive. Apply these gates to future matched runs after verifying equivalent output and interactions.
+
+**Exit.** The [roadmap](ROADMAP.md#v00-reference-workloads) maps each defined workload to its current demo and the next required implementation or measurement. Functional replays and comparative performance results have separate acceptance evidence.
 
 ### V01 · Stabilize the existing interaction slice and bring up Linux native
 
@@ -170,7 +210,15 @@ fn TaskTitle(_cx: Scope, title: Signal<String>) -> View {
 - **Web acceptance.** Match or beat the JavaScript baseline on primary rendering metrics for the declared workloads within the predeclared measurement tolerance. An inconclusive trial stays open. Report each renderer and workload, including regressions in latency, visual quality, or behavior.
 - **Native acceptance.** Use half the faster browser result’s p95 CPU frame work as a proposed starting target for the workloads with substantial rendering work. Also aim for materially lower input-to-present latency or higher sustainable workload throughput at the same responsiveness and visual quality. Set the exact latency or throughput thresholds in V00. At 60 Hz a frame interval is about 16.7 ms. If both apps meet the display limit, measure additional scene or update capacity at the same latency and frame cadence.
 
-**Example.** Replay the 2,000-shape editor scenario in the JavaScript canvas baseline, RustX Wasm, and native RustX. After verifying equivalent visible output and interactions, measure the cost of changing a small selection while panning. If full-scene regeneration dominates, retain stable draw data and update the changed region or batch. Then repeat the same trials. In a separate recovery run, force renderer loss on a supported GPU path and check that the CPU renderer resumes with the selection intact.
+#### Next slice · Native GPU benchmark
+
+Start with the 10,000-shape Engine workspace in the standalone RustX app on Apple Silicon. The measured native path runs through AppKit input, RustX layout, text and scene preparation, native accessibility, and Metal presentation. This path runs independently of the browser and its DOM. Reuse the Metal probe's drawable presentation callback and extend it to associate each scripted input with the first drawable that displays its update. [Existing presentation probe](ROADMAP.md#v08-interactive-scene-probe)
+
+1. Verify the native release build is using Metal and run the V00 fixed 60 Hz replay. Record CPU preparation and submission, GPU execution where timestamps are available, input-to-presentation latency, and missed present deadlines. Keep CPU submission and GPU execution timing distinct and record unavailable measurements explicitly.
+2. Match the visible workspace and interactions in RustX Wasm WebGPU and a tuned JavaScript Canvas 2D reference with hardware acceleration confirmed. Include a JavaScript WebGPU reference if it gives a faster result for equivalent output. Keep each run on the same physical machine and display at matching viewport size and scale. Verify output in an untimed pass to keep readback out of the measured interval. Log the active backend and report any fallback run with its actual renderer.
+3. Use comparable input timestamps for the native and browser presentation comparisons. Report host-specific timings separately when the start points differ, or use a common external measurement. Run the V00 warm-up and five interleaved trials for each path. Publish pooled p95, trial ranges, missed deadlines, and the gap to the existing V00 targets.
+
+The 2,000-shape rendering-only replay remains the CPU regression workload. Verify renderer loss and recovery in a separate run and check that restoring CPU rendering preserves the selection.
 
 **Exit.** Publish the benchmark protocol, hardware and renderer details, per-workload results, and open gaps in the roadmap. Carry missed targets forward as measurable work. Advertise performance leads only for the configurations and workloads that demonstrate them. Record device loss and recovery separately from throughput and latency.
 
@@ -229,4 +277,4 @@ Evidence location and exact reproduction
 Next actionable change or command
 ```
 
-**First action.** Define the first scene editing and data workspace recordings in V00 and identify the demo routes that exercise them. For platform implementation, continue V01 by replaying the form on macOS and a physical Linux X11 desktop. The Linux Xvfb startup check is in CI and the form replay passed in a virtual X11 display. Collect the first comparable frame-time samples as soon as the web and native workloads run.
+**Next implementation.** Match the visible workspace around the V08 board and profile the browser frame by phase before running the V00 trials. For V01, the form has macOS AppKit and Linux Xvfb replays. Windows nested scrolling and a physical Linux X11 desktop replay remain open. The [roadmap](ROADMAP.md) records the evidence and remaining work for each workload.

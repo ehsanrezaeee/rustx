@@ -17,16 +17,66 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 
 | Milestone | State and next work |
 | --- | --- |
-| RP-001 | The Engine demo has object lookup and a keyboard-first scene command workflow. The public windowless test harness replays scene editing and keyed reorder in the lab. Define the full scene-editing acceptance workload, then specify the large data workspace and live telemetry workflows. |
-| RP-005 | The first matched 2,000-shape CPU workload was measured on Apple M3. Software Canvas 2D had the lowest CPU frame time. GPU, presentation, and full interaction measurements remain open. |
+| RP-001 | V00 defines the scene editing, data workspace, telemetry, and startup reference workloads. Engine, Data, and Live telemetry provide the interactive workflows. Real telemetry transport and the comparative trials still need the work listed below. |
+| RP-005 | **Next milestone.** Run the matched 10,000-shape GPU benchmark, starting with the standalone macOS Metal app. The 2,000-shape CPU workload and retained CPU drag results provide fallback regression baselines. |
 | RP-002, RP-003, RP-004, and RP-006 | Browser semantics cleanup, context isolation, browser resource accounting, and external-store snapshots have shipped. Real BFCache restoration and broader device checks remain open. |
 | RP-007 | Windows and macOS developer-package startup was verified. The current delivery builds from source and produces no app ZIP. Clean-machine and signed distribution checks remain open if binary distribution resumes. |
 | **RP-008** | Windows CPU checks cover keyboard focus, resize, and off-screen focus reveal, with UI Automation readback. Headless Edge, Debian 12 X11 under Xvfb, and a macOS Apple Silicon form passed nested focus reveal and dialog restoration. Disabled groups keep their descendants out of the tab order and expose disabled state to host semantics. In-app typed drag-and-drop with a Rust preview passed macOS CPU and Chrome Wasm CPU replays. Next replay nested scrolling on Windows and the form on a physical Linux desktop. Native pointer capture across window boundaries, clipboard, files, mixed DPI, multiple windows, and Wayland remain open. |
 | **RP-009** | A hands-on macOS Japanese – Romaji check placed the candidate window near the caret. A replay through the live macOS input context verified cancel, Japanese commit, and one-step undo. The macOS Applications demo exposed linked form labels and validation help through NSAccessibility, confined navigation to the active modal, and posted new feedback without repeating unchanged messages after Escape. VoiceOver and native input checks on Windows and Linux remain open. |
-| **RP-010** | The M3 Applications demo presented through Metal. An injected drawable timeout retried on Metal, and intentional wgpu device destruction in a native fixture recovered on CPU with text and focus intact. The first matched CPU scene measurements are recorded below. Windows and Linux GPU validation, driver-induced loss, and comparative GPU, latency, and throughput measurements remain open. |
+| **RP-010** | The M3 Applications demo presented through Metal. An injected drawable timeout retried on Metal, and intentional wgpu device destruction in a native fixture recovered on CPU with text and focus intact. The next slice measures the standalone Engine app through native GPU presentation. Windows and Linux GPU validation, driver-induced loss, and comparative latency and throughput measurements remain open. |
 | RP-011 | Verify browser input and accessibility on desktop and physical Android/iOS, including Safari and Firefox coverage. |
 
+## Next milestone · Native GPU benchmark
+
+Start with the source-built Engine app on Apple Silicon. Replay the 10,000-shape workspace in a standalone window using AppKit input, RustX layout and accessibility, and Metal presentation. Extend the existing Metal probe to capture CPU preparation and submission, GPU execution where timestamps are available, and actual drawable presentation during the V00 fixed 60 Hz replay.
+
+On the same machine and display, match the browser workspace and replay it in RustX Wasm WebGPU and JavaScript with verified hardware-accelerated Canvas 2D. Include an equivalent JavaScript WebGPU reference if it improves the browser baseline. Check pixels outside the timed trial, record the active renderer, and report fallback runs separately. The milestone is complete when the matched input-to-presentation results, missed deadlines, and current distance from the targets are recorded. [V08 native GPU benchmark protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark)
+
+## V00 reference workloads
+
+The [reference workload specifications](VISION_IMPLEMENTATION.md#v00--define-the-reference-workloads-and-performance-contract) fix the datasets, actions, expected output, target hosts, and performance gates for future comparisons.
+
+| Workload | Current demo and evidence | Next required work |
+| --- | --- | --- |
+| Scene editing | **Engine** runs the 10,000-shape workflow. The independent software Canvas 2D board passed the interaction and pixel checkpoints. The native Metal probe recorded presentation timestamps for four isolated drag updates. | V08 runs the native Metal benchmark first, matches the browser workspace, and compares hardware-accelerated paths at fixed cadence. V04 extends platform coverage. |
+| Data workspace | **Data** provides a keyed 10,000-record virtual table with team filtering, ID lookup, inline editing, and row semantics. V05 adds local save, restore, and retry. Chrome and macOS CPU previously passed the focused edit and reorder workflow. | Verify storage in Chrome and a native macOS window. V05 owns filter scheduling and multi-instance conflicts. V08 owns the matching reference and key-to-presentation trials. |
+| Live telemetry | **Live telemetry** runs the local 20 Hz feed with a four-channel chart, bounded history, and query, pan, pause, and stop controls. | V05 extends delivery to higher rates. V06 verifies real transport. V08 runs the matched throughput and presentation trials. |
+| Open the workspace | **Engine** starts from a fixed scene and runs from source in native and web builds. | V09 instruments presentation of the first usable frame and runs the cold and warm comparisons. |
+
 ## Evidence
+
+### V05 recoverable record edits
+
+The Data workspace loads a versioned snapshot of changed names on first entry. The app owns the save session, so pending writes can finish after route navigation. Writes run one at a time. If edits arrive during a write, the next write includes the latest names. A failed write keeps the applied edits and offers a retry. The storage status confirms when the host has acknowledged a save. Concurrent app instances use the most recent completed snapshot.
+
+The Rust replays cover a rejected storage version, retrying a read, edits submitted during a write, completing a write off-route, retrying a failed write, and restoring two edited records after restart. The virtual table replay also covers session-only editing when the storage capability is unavailable. The release Wasm build `5779c36769ba15240d416ad258e40756b8b108d47614eb34140f96ff1d6a6581` passed quota handling, retry, and restore through the JavaScript service bridge in Node with simulated IndexedDB transactions.
+
+Web and native release builds succeeded. Direct Chrome IndexedDB and macOS window replays remain pending because the automatic approval service returned HTTP 404 before either run launched. The standalone validation fixtures are in ignored `.rustx/validation/v05-record-edits/`.
+
+### V03 live telemetry
+
+The route seeds 600 indices and accepts subsequent samples against a monotonic clock using one scoped timer. It retains 600 accepted indices and displays 300 sample positions at a time. Pausing freezes the values and leaves only the session deadline scheduled. Resuming accepts the current index, and the renderer leaves gaps for skipped indices. Query changes reseed history and cancel the outstanding service call so a delayed completion cannot update the new selection.
+
+The Rust replay uses a controllable clock and service completions to verify the 10-second pan, 20-second query switch, rejection of a delayed completion, five-second pause, 60-second stop at index 1799, and chart navigation during the five-second idle interval. It also checks the history bound and service cancellation on unmount.
+
+Headless Chrome 158.0.8127.89 ran the instrumented Wasm CPU build `0a18d132f83966e72e32fde081d0dda8cbc76708fc4ef201ef1501f4645842c5`. At 960 × 760 and scale 1, the replay advanced the browser clock through the V00 checkpoints. The feed resumed from sample 1403 to 1503 and stopped at 1799. The host draw counter stayed at 10 across five simulated idle seconds, and Tab and Enter still reached and activated the chart controls. A shorter wall-clock replay at 390 × 780 and scale 1 passed pan, query selection, pause, resume, and manual stop.
+
+The macOS CPU release demo at 960 × 760 and scale 2 passed a shorter replay with AppKit keyboard events and NSAccessibility readback for pan, query switch, pause, resume, manual stop, and keyboard access to the chart controls after stop. This replay used Apple M3 with macOS 27.0.1 (26A434).
+
+The standalone fixtures and output are in ignored `.rustx/validation/v03-telemetry/`. Real stream transport, a full wall-clock replay, higher sample rates, and the V08 comparative presentation measurements remain open.
+
+### V03 data workspace
+
+The Rust replay filters 10,000 records to 500, finds record 5004 at position 251, and reverses the order while its editor owns focus. The same row and editor IDs, draft, and selected character survive the move to position 250. The replay verifies one saved record, empty results, blank name validation, and Escape rollback. The table mounts at most 32 rows, including overscan and a possible retained focused row.
+
+Headless Chrome 158.0.8127.89 ran the instrumented Wasm CPU build `e103b20036b0c0fee864bbe7421e905a6ee38a6cc5b1834a702c3a0526178269` on Apple M3 with macOS 27.0.1 (26A434). Both viewports at scale 1 passed the workflow, including DOM table and row metadata, keyboard editing and reorder, wheel scrolling, and 20 filter and clear cycles. Each mounted 19 rows at the initial and final checkpoints. The maximum observed was 31 at both sizes.
+
+| Chrome viewport | Live Rust allocations, ready → settled (MiB) | Wasm memory capacity, ready → settled (MiB) |
+| --- | ---: | ---: |
+| 960 × 760 | 26.63 → 27.44 | 35.88 → 41.50 |
+| 390 × 780 | 24.95 → 25.80 | 31.69 → 36.69 |
+
+The measurements compare the first ready frame with the state after the cycles, a saved edit, and a final filter clear. Capacities and live allocations describe the Wasm runtime. A separate macOS CPU run at 960 × 760 and scale 2 verified filtering, ID lookup, focus, draft and selection retention across F2, and saving one record through AppKit keyboard events and NSAccessibility readback. The standalone replays and raw measurements are in ignored `.rustx/validation/v03-data-workspace/`. V04 platform and assistive-technology coverage, V05 recoverable edit state and scheduling, and V08 comparative presentation measurements remain open.
 
 ### First 2,000-shape CPU benchmark
 
@@ -67,7 +117,38 @@ On the M3 MacBook Air with macOS 27.0.1 (26A434), Rust 1.90.0, and Chrome 158.0.
 
 After the clip change, preparation p95 was 0.76 ms native and 1.70 ms in Wasm. Canvas 2D still leads this CPU workload. The reproduction commands and raw results are in the ignored `.rustx/validation/rp010-bench/` directory, with this pass in the `clip-before` and `clip-after` logs and JSON files. GPU comparisons, presentation cadence, input-to-visible latency, and Windows and Linux GPU validation remain open.
 
+### V08 interactive scene probe
+
+The independent JavaScript reference draws the V00 10,000-shape board with software Canvas 2D, culls by the visible grid range, and keeps paint order when an object moves. Plain HTML controls implement lookup, keyboard edits, pan, zoom, and a focus-confined command palette. In headless Chrome 158.0.8127.89, both the reference and the source-built RustX Wasm CPU demo passed the workflow at 960 × 760 and 390 × 780, scale 1. Across lookup, drag, zoom, and reset, every one of the 1,088,778 flat-interior pixel comparisons matched. A flat pixel matches its eight neighbors in each output. Excluding the 16-pixel board perimeter, 1.18–2.22% of all compared samples differed at edges. The reference paints the drawing board and uses HTML for the controls. The complete Engine route has additional visible content and a different layout.
+
+On the same Apple M3 and macOS 27.0.1 (26A434), a timing probe delivered the four drag updates roughly 350 ms apart at 960 × 760, scale 2. Headed Chrome traced each drag to its corresponding compositor presentation feedback. The native probe tagged AppKit dispatch and recorded each Metal drawable's `presentedTime`. Browser callback duration includes the work performed by that page's animation callback. For RustX that includes engine work, CPU rasterization, canvas upload, and semantics synchronization.
+
+| Probe path | Browser animation callback (ms) | Input to presentation endpoint (ms) |
+| --- | ---: | ---: |
+| RustX Wasm CPU | 36.2–62.4 | 76.3–102.6 to Chromium feedback |
+| JavaScript Canvas 2D board | 0.13–0.46 | 27.7–39.4 to Chromium feedback |
+| Native RustX Metal |  | 47.1–48.4 from AppKit dispatch to Metal presentation |
+
+These are ranges over four isolated updates per path. Browser feedback starts at Chromium's input timestamp and the native sample starts at AppKit dispatch. The V00 comparison still requires the same visible workspace, fixed 60 Hz input cadence, and five interleaved trials. The trace also shows RustX's browser pointer handlers taking 1.8–6.0 ms in this probe. Split the animation callback into engine preparation, CPU rasterization, upload, and semantic projection before choosing an optimization. The source-built RustX Wasm bundle was `5954e5e4a5a960737f15a2b0ecc8038550a4f081e914cc09eef7a75769a31450`. The reference, reproduction commands, screenshots, and traces are in ignored `.rustx/validation/v08-interactive/`.
+
+### V08 retained CPU scene rendering
+
+The CPU renderer retains pixels from the opaque interior of an eligible canvas of axis-aligned rectangles. With the same camera and canvas geometry, it paints rows affected by changed shapes and repaints shapes along the clip boundary. Each renderer retains one canvas raster up to 8 MiB. Incompatible scenes use a full repaint. The regression compares complete buffers after an overlapping edit, an unchanged frame, an edit near the clip boundary, camera zoom, and a scale change.
+
+On Apple M3 with macOS 27.0.1 (26A434), Rust 1.90.0, and Node 24.18.1 for Wasm, the windowless harness mounted the full Engine demo at 960 × 760 logical pixels, scale 2. Five interleaved before-and-after trials per path warmed up once and measured 20 four-move drags per trial. Each measured drag started from a fresh demo mount with the board drawn once. Timed work included pointer dispatch, Rust frame preparation, and the complete CPU framebuffer draw. Every post-drag framebuffer hash matched across all trials and builds. Browser upload, host presentation, and GPU execution are outside this timing.
+
+| CPU path | Median before → after (ms) | p95 before → after (ms) | Rasterization p95 before → after (ms) |
+| --- | ---: | ---: | ---: |
+| Native RustX | 13.14 → 8.54 | 13.50 → 9.03 | 11.55 → 7.25 |
+| RustX Wasm in Node | 29.73 → 15.79 | 30.50 → 18.50 | 27.60 → 15.69 |
+
+In headless Chrome 158.0.8127.89 at 960 × 760, scale 2, the browser profile ran three alternating trials of five four-move drags per build. Each trial warmed up once and each measured drag reloaded the app. Pooled p95 from the page's pointer dispatch to completed Canvas 2D and DOM semantics updates fell from 39.0 to 26.7 ms. Within the host animation callback, the Rust/Wasm frame call fell from 28.5 to 16.7 ms at p95, and DOM inspection and semantics synchronization fell from 3.2 to 3.0 ms. This profile waited for each update to finish before sending the next move and ended before compositor presentation.
+
+Headless Chrome 158.0.8127.89 replayed the source-built Wasm CPU demo at 960 × 760 and 390 × 780, scale 1, including the drag pixel checkpoint, keyboard edit, pan, zoom, and palette focus restoration. The build ID was `f8210d56c14288d328061f2ba26b8c5c4edc9f7138f421c439bdf0a3fe891bf7`. The app-local AppKit CPU replay passed at 960 × 760, scale 2, with the expected post-drag pixel read from the native presentation layer. The workspace passed 49 unit tests and one doc test, with the existing loopback check ignored. Commands, raw timings, and replay logs are in ignored `.rustx/validation/v08-editor-speed/`. The matched Canvas 2D workspace comparison and fixed-cadence presentation measurements remain open.
+
 ### Platform replays
+
+The V00 Engine replay used the 10,000-shape demo from checkout `5adfba9` with the workspace replay changes. A four-step drag moved object 12 from `(660, 0)` to `(684, 16)`. Right Arrow moved it to `(694, 16)`. Pan and zoom reached `(552, 4)` at 1.25×; both palette reset and Escape restored board focus. The windowless lab replay also checked the adjacent object's unchanged transform and the input's stable ID. Headless Chrome 158.0.8127.89 exercised the Wasm CPU build `5954e5e4a5a960737f15a2b0ecc8038550a4f081e914cc09eef7a75769a31450` at 960 × 760 and 390 × 780, scale 1. On Apple Silicon macOS 27.0.1 (26A434), app-local AppKit pointer and keyboard events drove the CPU demo at 960 × 760, scale 2. NSAccessibility supplied focus and state readback. The browser canvas and native CPU presentation layer both showed `#f2ab70` at the post-drag checkpoint. `cargo test --workspace --locked --offline` passed 48 unit tests and one documentation test, with the existing loopback check ignored. Replays and logs are in ignored `.rustx/validation/v00-workloads/`. These runs verify the workflow. Matched performance and presentation timing remain open.
 
 The first desktop-interaction slice from the GPUI comparison adds typed in-app drag-and-drop to the Engine demo. On Apple Silicon macOS 27.0.1 (26A434), app-local AppKit mouse and keyboard events pinned object 12 on release. The native CPU presentation layer contained the expected preview pixel during the gesture and cleared it on release. NSAccessibility readback confirmed Escape preserved the previous pin and Enter pinned object 13. Headless Chrome 158.0.8127.89 verified preview pixels, typed drop, click suppression when releasing back over the source, Escape, explicit DOM capture loss, and keyboard activation at 960 × 760 and 390 × 780. The existing scene-command replay also passed at 960 × 600 and 390 × 620. The Wasm CPU build was `9c62fd47b07ed8d6e5336657d2defea9ccb35a98bf2dac2b16ae2a25536c8593`. Workspace validation passed 48 unit tests and one documentation test, with the existing loopback check ignored. Rust and contributor formatting checks passed. The replays and logs are in ignored `.rustx/validation/gpui-drag/`. GPU preview, Windows and Linux drag, and physical touch remain open.
 

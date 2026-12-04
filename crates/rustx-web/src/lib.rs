@@ -72,7 +72,7 @@ impl WebApp {
             scroll: Option<u64>,
         ) {
             let local_clip = b.clip_bounds(clip);
-            let scroll = if b.node.role == Some("list") {
+            let scroll = if b.node.control.scroll_offset.is_some() {
                 Some(b.node.id)
             } else {
                 scroll

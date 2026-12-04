@@ -114,6 +114,21 @@ impl TestApp {
         self.update();
     }
 
+    /// Send a primary pointer drag through logical viewport coordinates.
+    /// The path must include a press point and at least one move point.
+    #[track_caller]
+    pub fn drag_along(&mut self, path: &[Point]) {
+        assert!(path.len() >= 2, "a drag needs at least two points");
+        self.engine.pointer_down(path[0]);
+        self.update();
+        for &point in &path[1..] {
+            self.engine.pointer_move(point);
+            self.update();
+        }
+        self.engine.pointer_up(path[path.len() - 1]);
+        self.update();
+    }
+
     /// Send a wheel event at logical viewport coordinates with pixel deltas.
     pub fn wheel_at(&mut self, at: impl Into<Point>, dx: f64, dy: f64) {
         self.engine.wheel_at(at.into(), dx, dy);

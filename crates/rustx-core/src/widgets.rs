@@ -23,6 +23,9 @@ impl Choice {
 pub struct ControlState {
     /// Committed Rust scroll position used for normalized Scroll notifications.
     pub scroll_offset: Option<f64>,
+    /// Full logical row count for a virtual table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<usize>,
     pub disabled: bool,
     pub read_only: bool,
     pub checked: Option<bool>,

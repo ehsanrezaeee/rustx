@@ -402,10 +402,10 @@ export class SemanticProjection {
       attr('aria-invalid', c.invalid || null);
       attr('aria-required', c.required || null);
       attr('aria-live', c.live);
-      if (n.position) {
-        attr('aria-posinset', n.position[0]);
-        attr('aria-setsize', n.position[1]);
-      }
+      attr('aria-rowcount', c.row_count);
+      attr('aria-rowindex', n.role === 'row' ? n.position?.[0] : null);
+      attr('aria-posinset', n.role === 'row' ? null : n.position?.[0]);
+      attr('aria-setsize', n.role === 'row' ? null : n.position?.[1]);
       el.tabIndex = c.disabled ? -1 : (c.tab_index ?? (n.focusable ? 0 : -1));
       if ('disabled' in el) el.disabled = !!c.disabled;
       el.lang = c.lang || '';
@@ -447,7 +447,12 @@ export class SemanticProjection {
         height: `${Math.max(1, h)}px`,
         zIndex: String(g.paint_order ?? 0),
         pointerEvents:
-          n.focusable || n.draggable || ['list', 'dialog'].includes(n.role) ? 'auto' : 'none',
+          n.focusable ||
+          n.draggable ||
+          c.row_count !== undefined ||
+          ['list', 'dialog'].includes(n.role)
+            ? 'auto'
+            : 'none',
         clipPath:
           vw > 0 && vh > 0
             ? `inset(${Math.max(0, vy - y)}px ${Math.max(0, x + w - vx - vw)}px ${Math.max(0, y + h - vy - vh)}px ${Math.max(0, vx - x)}px)`

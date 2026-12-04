@@ -8,10 +8,14 @@ static ALLOCATOR: rustx::allocation::CountingAllocator<std::alloc::System> =
 pub mod applications;
 #[path = "capabilities.rustx"]
 pub mod capabilities;
+#[path = "data_workspace.rustx"]
+mod data_workspace;
 #[path = "playground.rustx"]
 pub mod playground;
 #[path = "store.rustx"]
 pub mod store;
+#[path = "telemetry.rustx"]
+mod telemetry;
 #[path = "visual.rustx"]
 pub mod visual;
 use rustx::prelude::*;
@@ -27,6 +31,14 @@ pub fn start_page() -> i32 {
     #[cfg(not(target_arch = "wasm32"))]
     if std::env::var("RUSTX_DEMO").as_deref() == Ok("applications") {
         return 4;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var("RUSTX_DEMO").as_deref() == Ok("data") {
+        return 9;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var("RUSTX_DEMO").as_deref() == Ok("telemetry") {
+        return 10;
     }
     0
 }
@@ -64,8 +76,10 @@ mod tests {
     use rustx_engine::testing::{Modifiers, TestApp};
 
     #[test]
-    fn scene_workspace_replays_lookup_edit_and_palette() {
-        let mut app = TestApp::from_engine((960., 600.), engine().0);
+    fn scene_workspace_replays_lookup_drag_edit_and_palette() {
+        use rustx_engine::vello::kurbo::Vec2;
+
+        let mut app = TestApp::from_engine((960., 760.), engine().0);
         assert!(app.focus("nav-engine"));
         assert!(app.press_key("Enter"));
 
@@ -85,16 +99,41 @@ mod tests {
         let selection = |app: &TestApp| app.snapshot().find("board-picked").unwrap().text_content();
         assert_eq!(selection(&app), "Selected object: 12 · x 660, y 0");
 
+        let drawing = |app: &TestApp| {
+            app.snapshot()
+                .find("drawing-board")
+                .unwrap()
+                .drawing
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(drawing(&app).len(), 10_000);
+        let neighbor = drawing(&app).shape(12).transform;
         assert!(app.focus("board-edit"));
         app.click_at(app.visible_bounds("board-edit").unwrap().center());
         assert!(app.focus("drawing-board"));
         let canvas = app.focused().unwrap();
+        let board = app.bounds("drawing-board").unwrap();
+        let start = board.origin() + Vec2::new(32., 32.);
+        let path = [0., 1., 2., 3., 4.].map(|step| start + Vec2::new(6. * step, 4. * step));
+        assert!(path
+            .iter()
+            .all(|&point| app.visible_bounds("drawing-board").unwrap().contains(point)));
+        app.drag_along(&path);
+        assert_eq!(selection(&app), "Selected object: 12 · x 684, y 16");
+        assert_eq!(app.focused(), Some(canvas));
+        assert_eq!(drawing(&app).shape(12).transform, neighbor);
         assert!(app.press_key("ArrowRight"));
-        assert_eq!(selection(&app), "Selected object: 12 · x 670, y 0");
+        assert_eq!(selection(&app), "Selected object: 12 · x 694, y 16");
 
         let camera = |app: &TestApp| app.snapshot().find("drawing-board").unwrap().camera;
+        assert!(app.press_key("j"));
+        assert_eq!(camera(&app).x, 520.);
         assert!(app.press_key("z"));
-        assert_eq!(camera(&app).zoom, 1.25);
+        assert_eq!(
+            app.snapshot().find("camera-state").unwrap().text_content(),
+            "Camera 552.0, 4.0 · zoom 1.25"
+        );
         assert!(app.press_key("k"));
         let semantics = app.semantics();
         let search = semantics.find("scene-command-search").unwrap();
@@ -141,7 +180,8 @@ mod tests {
         assert_eq!(app.focused(), Some(canvas));
         let tree = app.snapshot();
         assert_eq!(tree.find("board-object-id").unwrap().id, input);
-        assert_eq!(selection(&app), "Selected object: 12 · x 670, y 0");
+        assert_eq!(selection(&app), "Selected object: 12 · x 694, y 16");
+        assert_eq!(drawing(&app).shape(12).transform, neighbor);
     }
 
     #[test]
@@ -165,6 +205,265 @@ mod tests {
         assert!(app.focus("edit-ALPHA"));
         app.resize((390., 620.), 2.);
         assert_eq!(app.focused(), Some(editor));
+    }
+
+    #[test]
+    fn data_workspace_preserves_the_focused_draft_and_bounds_mounted_rows() {
+        let services = ServiceClient::default();
+        let (engine, _) = engine_with_environment(
+            HostCapabilities::get_cancel(),
+            services.clone(),
+            TaskQueue::default(),
+        )
+        .unwrap();
+        let mut app = TestApp::from_engine((960., 760.), engine);
+        assert!(app.focus("nav-data"));
+        assert!(app.press_key("Enter"));
+        let load = services
+            .drain()
+            .into_iter()
+            .find(|cmd| matches!(cmd.operation, ServiceOperation::StorageGet { .. }))
+            .unwrap();
+        assert!(services.complete(SERVICE_VERSION, load.id, Err(ServiceError::Unavailable)));
+        app.update();
+        let expect_rows = |app: &TestApp, count| {
+            fn mounted_rows(node: &SemanticNode) -> usize {
+                usize::from(node.role == "row")
+                    + node.children.iter().map(mounted_rows).sum::<usize>()
+            }
+            let tree = app.semantics();
+            let table = tree.find("records-table").unwrap();
+            assert_eq!(table.role, "table");
+            assert_eq!(table.control.row_count, Some(count));
+            let mounted = mounted_rows(table);
+            assert!(mounted <= 32 && (mounted > 0) == (count > 0));
+        };
+        expect_rows(&app, 10_000);
+        assert!(app.focus("records-filter"));
+        assert!(app.type_text("Team 03"));
+        expect_rows(&app, 500);
+        assert!(app.focus("records-jump"));
+        assert!(app.type_text("5004"));
+        assert!(app.press_key("Enter"));
+        let row_id = "records-table-row-5004";
+        assert!(app.visible_bounds(row_id).is_some());
+        let tree = app.semantics();
+        let row = tree.find(row_id).unwrap();
+        assert_eq!(row.label, "Record 05004");
+        assert_eq!(row.position, Some((251, 500)));
+        let row_identity = row.id;
+        let name_id = "record-name-5004";
+        assert!(app.focus(name_id));
+        let editor_id = app.focused().unwrap();
+        assert!(app.press_key("End"));
+        assert!(app.type_text(" revised"));
+        assert!(app.press_key_with_modifiers(
+            "ArrowLeft",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            }
+        ));
+        let selection = |app: &TestApp| {
+            app.snapshot()
+                .find(name_id)
+                .unwrap()
+                .editing
+                .as_ref()
+                .unwrap()
+                .selection
+        };
+        let draft_selection = selection(&app);
+        assert_ne!(draft_selection.anchor, draft_selection.focus);
+        assert!(app.press_key("F2"));
+        let tree = app.semantics();
+        let row = tree.find(row_id).unwrap();
+        assert_eq!(row.position, Some((250, 500)));
+        assert_eq!(row.id, row_identity);
+        assert_eq!(tree.find(name_id).unwrap().value, "Record 05004 revised");
+        assert_eq!(app.focused(), Some(editor_id));
+        assert_eq!(selection(&app), draft_selection);
+        assert!(app.visible_bounds(name_id).is_some());
+        assert!(app.press_key("Enter"));
+        assert_eq!(
+            app.semantics().find("records-status").unwrap().label,
+            "Updated record 05004."
+        );
+
+        assert!(app.focus("records-filter"));
+        let select_all = |app: &mut TestApp| {
+            assert!(app.press_key_with_modifiers(
+                "a",
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                }
+            ));
+        };
+        for _ in 0..20 {
+            select_all(&mut app);
+            assert!(app.press_key("Backspace"));
+            expect_rows(&app, 10_000);
+            assert!(app.type_text("Team 03"));
+            expect_rows(&app, 500);
+        }
+        select_all(&mut app);
+        assert!(app.type_text("no team"));
+        expect_rows(&app, 0);
+        select_all(&mut app);
+        assert!(app.press_key("Backspace"));
+        assert!(app.focus("records-jump"));
+        assert!(app.press_key("Enter"));
+        let tree = app.semantics();
+        assert_eq!(tree.find(name_id).unwrap().value, "Record 05004 revised");
+        assert_eq!(tree.find("record-name-5005").unwrap().value, "Record 05005");
+        assert_eq!(
+            tree.find("records-saved").unwrap().label,
+            "1 changed record"
+        );
+        assert!(app.focus(name_id));
+        select_all(&mut app);
+        assert!(app.press_key("Backspace"));
+        assert!(app.press_key("Enter"));
+        assert!(app.semantics().find(name_id).unwrap().control.invalid);
+        assert!(app.press_key("Escape"));
+        assert_eq!(
+            app.semantics().find(name_id).unwrap().value,
+            "Record 05004 revised"
+        );
+    }
+
+    #[test]
+    fn data_workspace_restores_and_retries_serialized_saves() {
+        let open = |services: &ServiceClient| {
+            let (engine, _) = engine_with_environment(
+                HostCapabilities::get_cancel(),
+                services.clone(),
+                TaskQueue::default(),
+            )
+            .unwrap();
+            TestApp::from_engine((960., 760.), engine)
+        };
+        let click = |app: &mut TestApp, id| {
+            assert!(app.focus(id), "{id}");
+            assert!(app.press_key("Enter"), "{id}");
+        };
+        let complete = |app: &mut TestApp, services: &ServiceClient, id, result| {
+            assert!(services.complete(SERVICE_VERSION, id, result));
+            app.update();
+        };
+        let reads = |services: &ServiceClient| {
+            services
+                .drain()
+                .into_iter()
+                .filter(|cmd| matches!(cmd.operation, ServiceOperation::StorageGet { .. }))
+                .collect::<Vec<_>>()
+        };
+        let writes = |services: &ServiceClient| {
+            services
+                .drain()
+                .into_iter()
+                .filter_map(|cmd| match cmd.operation {
+                    ServiceOperation::StorageSet {
+                        version: 1, value, ..
+                    } => Some((cmd.id, value)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let edit = |app: &mut TestApp, id, suffix| {
+            assert!(app.focus(id), "{id}");
+            assert!(app.press_key("End"));
+            assert!(app.type_text(suffix));
+            assert!(app.press_key("Enter"));
+        };
+        let services = ServiceClient::default();
+        let mut app = open(&services);
+        click(&mut app, "nav-data");
+        let load = reads(&services);
+        assert_eq!(load.len(), 1);
+        assert!(app.semantics().find("records-table").is_none());
+        complete(
+            &mut app,
+            &services,
+            load[0].id,
+            Ok(ServiceValue::Storage {
+                version: 99,
+                value: "{}".into(),
+            }),
+        );
+        assert!(app.semantics().find("records-table").is_none());
+        assert!(writes(&services).is_empty());
+        click(&mut app, "records-retry");
+        let retry = reads(&services);
+        assert_eq!(retry.len(), 1);
+        complete(
+            &mut app,
+            &services,
+            retry[0].id,
+            Ok(ServiceValue::Storage {
+                version: 1,
+                value: r#"{"1":"Restored name"}"#.into(),
+            }),
+        );
+        assert_eq!(
+            app.semantics().find("record-name-1").unwrap().value,
+            "Restored name"
+        );
+        edit(&mut app, "record-name-1", " first");
+        let first = writes(&services);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, r#"{"1":"Restored name first"}"#);
+        edit(&mut app, "record-name-2", " second");
+        assert!(writes(&services).is_empty());
+        click(&mut app, "nav-home");
+        complete(&mut app, &services, first[0].0, Ok(ServiceValue::Unit));
+        let merged = writes(&services);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].1,
+            r#"{"1":"Restored name first","2":"Record 00002 second"}"#
+        );
+        complete(&mut app, &services, merged[0].0, Err(ServiceError::Busy));
+        click(&mut app, "nav-data");
+        assert!(reads(&services).is_empty());
+        assert_eq!(
+            app.semantics().find("record-name-2").unwrap().value,
+            "Record 00002 second"
+        );
+        click(&mut app, "records-retry");
+        let retried = writes(&services);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].1, merged[0].1);
+        complete(&mut app, &services, retried[0].0, Ok(ServiceValue::Unit));
+        assert!(app.semantics().find("records-retry").is_none());
+
+        let restarted = ServiceClient::default();
+        let mut app = open(&restarted);
+        click(&mut app, "nav-data");
+        let load = reads(&restarted);
+        assert_eq!(load.len(), 1);
+        complete(
+            &mut app,
+            &restarted,
+            load[0].id,
+            Ok(ServiceValue::Storage {
+                version: 1,
+                value: retried[0].1.clone(),
+            }),
+        );
+        assert_eq!(
+            app.semantics().find("record-name-1").unwrap().value,
+            "Restored name first"
+        );
+        assert_eq!(
+            app.semantics().find("record-name-2").unwrap().value,
+            "Record 00002 second"
+        );
+        assert_eq!(
+            app.semantics().find("record-name-3").unwrap().value,
+            "Record 00003"
+        );
     }
 }
 

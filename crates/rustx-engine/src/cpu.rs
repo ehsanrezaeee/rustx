@@ -1,19 +1,39 @@
 //! Explicit software backend; layout and shaped glyph positions stay in Rust.
+mod canvas_raster;
+
+use self::canvas_raster::{CanvasFrame, CanvasRaster};
 use crate::{layout::BoxNode, text::TextEngine};
 use rustx_core::{drawing::Primitive, Kind};
 use std::collections::HashMap;
+use std::rc::Rc;
 use tiny_skia::*;
 use vello::kurbo::{Affine, PathEl, Point as LayoutPoint, RoundedRect, Shape};
 pub struct CpuRenderer {
     pub pixmap: Pixmap,
     fonts: HashMap<u64, fontdue::Font>,
     glyphs: crate::cache::BudgetCache<(u64, u16, u32), (fontdue::Metrics, Vec<u8>)>,
+    canvas_clips: crate::cache::BudgetCache<CanvasClipKey, Rc<Mask>>,
+    canvas_raster: Option<CanvasRaster>,
+    retained_canvas_this_frame: bool,
     pub visited: usize,
     pub culled: usize,
     pub drawing_visible: usize,
     pub clear_color: u32,
     images: HashMap<String, Pixmap>,
     image_epoch: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CanvasClipKey {
+    bounds: [u64; 4],
+    radius: u32,
+    scale: u32,
+    target: (u32, u32),
+    repeated: bool,
+}
+struct CanvasClip<'a> {
+    path: &'a Path,
+    ancestor: Option<&'a Mask>,
+    retain_pixels: bool,
 }
 fn path(rect: vello::kurbo::Rect, radius: f32, scale: f32) -> Path {
     let p = RoundedRect::from_rect(rect, radius as f64).to_path(0.1);
@@ -53,7 +73,7 @@ fn color(v: u32, alpha: f32) -> Color {
     )
 }
 
-fn pixel_aligned_rect(transform: Affine, width: f64, height: f64, scale: f32) -> Option<Rect> {
+fn axis_aligned_rect(transform: Affine, width: f64, height: f64, scale: f32) -> Option<Rect> {
     let [_, y_axis_skew, x_axis_skew, _, _, _] = transform.as_coeffs();
     if y_axis_skew != 0. || x_axis_skew != 0. {
         return None;
@@ -66,15 +86,13 @@ fn pixel_aligned_rect(transform: Affine, width: f64, height: f64, scale: f32) ->
         end.x as f32 * scale,
         end.y as f32 * scale,
     ];
-    // The rectangle scanner converts device edges to integers. Leave very
-    // large coordinates with the path scanner's clipping logic.
-    if [x0, y0, x1, y1]
-        .iter()
-        .any(|edge| edge.fract() != 0. || edge.abs() > (1 << 23) as f32)
-    {
-        return None;
-    }
     Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+}
+
+fn pixel_aligned(rect: Rect, limit: f32) -> bool {
+    [rect.left(), rect.top(), rect.right(), rect.bottom()]
+        .iter()
+        .all(|edge| edge.fract() == 0. && edge.abs() <= limit)
 }
 
 impl CpuRenderer {
@@ -97,6 +115,9 @@ impl CpuRenderer {
             pixmap: Pixmap::new(w, h).unwrap(),
             fonts: HashMap::new(),
             glyphs: crate::cache::BudgetCache::new(2048, 4 * 1024 * 1024),
+            canvas_clips: crate::cache::BudgetCache::new(4, 8 * 1024 * 1024),
+            canvas_raster: None,
+            retained_canvas_this_frame: false,
             visited: 0,
             culled: 0,
             drawing_visible: 0,
@@ -138,6 +159,10 @@ impl CpuRenderer {
             }
         }
         if let Some(b) = id.and_then(|id| find(root, id)) {
+            let decorations = crate::editing::decorations(b, text);
+            if decorations.is_empty() {
+                return;
+            }
             let mut clip = Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
             clip.fill_path(
                 &path(b.rect, b.node.style.radius, scale),
@@ -145,7 +170,7 @@ impl CpuRenderer {
                 true,
                 Transform::identity(),
             );
-            for (rect, ink, alpha) in crate::editing::decorations(b, text) {
+            for (rect, ink, alpha) in decorations {
                 let mut paint = Paint::default();
                 paint.set_color(color(ink, alpha));
                 self.pixmap.fill_path(
@@ -190,8 +215,12 @@ impl CpuRenderer {
         self.visited = 0;
         self.culled = 0;
         self.drawing_visible = 0;
+        self.retained_canvas_this_frame = false;
         self.pixmap.fill(color(self.clear_color, 1.));
         self.walk(root, text, scale, None, 1.);
+        if !self.retained_canvas_this_frame {
+            self.canvas_raster = None;
+        }
     }
     fn walk(
         &mut self,
@@ -324,7 +353,10 @@ impl CpuRenderer {
                 mask,
             );
         }
-        let clip = if s.clip || b.node.kind == Kind::Image {
+        let decorations = crate::controls::decorations(b);
+        let canvas_owns_clip =
+            b.node.kind == Kind::Canvas && b.children.is_empty() && decorations.is_empty();
+        let clip = if (s.clip && !canvas_owns_clip) || b.node.kind == Kind::Image {
             let mut clip = Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
             clip.fill_path(&p, FillRule::Winding, true, Transform::identity());
             if let Some(parent) = mask {
@@ -377,7 +409,7 @@ impl CpuRenderer {
                 );
             }
         }
-        for (rect, ink) in crate::controls::decorations(b) {
+        for (rect, ink) in decorations {
             let mut control_paint = Paint::default();
             control_paint.set_color(color(ink, alpha));
             self.pixmap.fill_path(
@@ -389,7 +421,17 @@ impl CpuRenderer {
             );
         }
         if b.node.kind == Kind::Canvas {
-            self.paint_canvas(b, text, scale, &p, child_mask, alpha);
+            self.paint_canvas(
+                b,
+                text,
+                scale,
+                CanvasClip {
+                    path: &p,
+                    ancestor: mask,
+                    retain_pixels: canvas_owns_clip,
+                },
+                alpha,
+            );
         }
         for c in &b.children {
             self.walk(c, text, scale, child_mask, alpha)
@@ -554,8 +596,7 @@ impl CpuRenderer {
         b: &BoxNode,
         text: &mut TextEngine,
         scale: f32,
-        clip_path: &Path,
-        parent_mask: Option<&Mask>,
+        clip: CanvasClip<'_>,
         alpha: f32,
     ) {
         let Some(scene) = &b.node.drawing else {
@@ -563,45 +604,54 @@ impl CpuRenderer {
         };
         let ids = scene.visible(b.node.camera, b.rect.width(), b.rect.height());
         self.drawing_visible += ids.len();
-        let rect_clip = (b.node.style.radius == 0. && alpha == 1.)
-            .then(|| clip_path.bounds())
-            .filter(|rect| {
-                // Stay within the clip path scanner's antialiasing coordinate range.
-                [rect.left(), rect.top(), rect.right(), rect.bottom()]
-                    .iter()
-                    .all(|edge| edge.fract() == 0. && edge.abs() < 8192.)
-            });
+        let clip_bounds = clip.path.bounds();
+        let frame = if clip.retain_pixels
+            && clip.ancestor.is_none()
+            && alpha == 1.
+            && !self.retained_canvas_this_frame
+            && !ids.is_empty()
+        {
+            CanvasFrame::prepare(
+                self.canvas_raster.as_ref(),
+                &self.pixmap,
+                b,
+                scale,
+                clip_bounds,
+                scene,
+                &ids,
+            )
+        } else {
+            None
+        };
+        let integral_clip = alpha == 1. && pixel_aligned(clip_bounds, 8191.);
+        let rect_clip = (integral_clip && b.node.style.radius == 0.).then_some(clip_bounds);
         let mut canvas_mask = None;
-        for id in ids {
+        for (index, id) in ids.into_iter().enumerate() {
+            if frame.as_ref().is_some_and(|frame| !frame.paints(index)) {
+                continue;
+            }
             let shape = scene.shape(id);
             let t = crate::drawing::canvas_transform(shape, b.node.camera, (b.rect.x0, b.rect.y0));
-            let rect = if matches!(shape.primitive, Primitive::Rect { radius: 0. }) {
-                pixel_aligned_rect(t, shape.bounds.width(), shape.bounds.height(), scale)
+            let fill_rect = if matches!(shape.primitive, Primitive::Rect { radius: 0. }) {
+                axis_aligned_rect(t, shape.bounds.width(), shape.bounds.height(), scale)
+                    // The rectangle scanner converts device edges to integers.
+                    .filter(|rect| pixel_aligned(*rect, (1 << 23) as f32))
             } else {
                 None
             };
-            let (rect, mask) = match (rect, rect_clip) {
-                (Some(rect), Some(clip)) => {
+            let (rect, mask) = match (fill_rect, rect_clip) {
+                (Some(rect), Some(scissor)) => {
                     // Inside this integral clip, coverage comes entirely from the parent.
-                    let Some(clipped) = rect.intersect(&clip) else {
+                    let Some(clipped) = rect.intersect(&scissor) else {
                         continue;
                     };
-                    (Some(clipped), parent_mask)
+                    (Some(clipped), clip.ancestor)
                 }
                 _ => {
                     let mask = canvas_mask.get_or_insert_with(|| {
-                        let mut mask =
-                            Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
-                        mask.fill_path(clip_path, FillRule::Winding, true, Transform::identity());
-                        if let Some(parent) = parent_mask {
-                            for (coverage, parent) in mask.data_mut().iter_mut().zip(parent.data())
-                            {
-                                *coverage = ((*coverage as u16 * *parent as u16) / 255) as u8;
-                            }
-                        }
-                        mask
+                        self.canvas_clip(b, scale, clip.path, clip.ancestor)
                     });
-                    (rect, Some(&*mask))
+                    (fill_rect, Some(&**mask))
                 }
             };
             let mut paint = Paint::default();
@@ -743,6 +793,58 @@ impl CpuRenderer {
                 }
             }
         }
+        if let Some(frame) = frame {
+            self.retained_canvas_this_frame = true;
+            self.canvas_raster = frame.finish(self.canvas_raster.take(), &mut self.pixmap);
+        }
+    }
+
+    fn canvas_clip(
+        &mut self,
+        b: &BoxNode,
+        scale: f32,
+        clip_path: &Path,
+        parent: Option<&Mask>,
+    ) -> Rc<Mask> {
+        let b_rect = b.rect;
+        let key = CanvasClipKey {
+            bounds: [b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1].map(f64::to_bits),
+            radius: b.node.style.radius.to_bits(),
+            scale: scale.to_bits(),
+            target: (self.pixmap.width(), self.pixmap.height()),
+            repeated: b.node.style.clip,
+        };
+        // An ancestor mask can change even when the canvas geometry is stable.
+        if parent.is_none() {
+            if let Some(mask) = self.canvas_clips.get(&key) {
+                return mask.clone();
+            }
+        }
+        let mut mask = Mask::new(key.target.0, key.target.1).unwrap();
+        mask.fill_path(clip_path, FillRule::Winding, true, Transform::identity());
+        if let Some(parent) = parent {
+            for (coverage, parent) in mask.data_mut().iter_mut().zip(parent.data()) {
+                let own = u16::from(*coverage);
+                let inherited = own * u16::from(*parent) / 255;
+                // Keep the same rounding when both the node and its canvas paint clip.
+                *coverage = if key.repeated {
+                    (own * inherited / 255) as u8
+                } else {
+                    inherited as u8
+                };
+            }
+        } else if key.repeated {
+            for coverage in mask.data_mut() {
+                let own = u16::from(*coverage);
+                *coverage = (own * own / 255) as u8;
+            }
+        }
+        let mask = Rc::new(mask);
+        if parent.is_none() {
+            self.canvas_clips
+                .insert(key, mask.clone(), mask.data().len());
+        }
+        mask
     }
 }
 
@@ -773,8 +875,9 @@ mod tests {
                 crate::drawing::geometry(&shape, Camera::default(), (0., 0.));
             let path = geometry_path(&(transform * geometry), 2.);
             let rect =
-                pixel_aligned_rect(transform, shape.bounds.width(), shape.bounds.height(), 2.)
+                axis_aligned_rect(transform, shape.bounds.width(), shape.bounds.height(), 2.)
                     .unwrap();
+            assert!(pixel_aligned(rect, (1 << 23) as f32));
             let mut paint = Paint::default();
             paint.set_color(color(shape.fill, 0.6));
             let mut expected = Pixmap::new(48, 32).unwrap();
@@ -801,9 +904,10 @@ mod tests {
 
     #[test]
     fn fractional_and_skewed_rectangles_keep_the_path_rasterizer() {
-        assert!(pixel_aligned_rect(Affine::translate((0.25, 0.)), 8., 8., 1.).is_none());
-        assert!(pixel_aligned_rect(Affine::rotate(0.2), 8., 8., 1.).is_none());
-        assert!(pixel_aligned_rect(Affine::IDENTITY, f64::INFINITY, 8., 1.).is_none());
+        let rect = axis_aligned_rect(Affine::translate((0.25, 0.)), 8., 8., 1.).unwrap();
+        assert!(!pixel_aligned(rect, (1 << 23) as f32));
+        assert!(axis_aligned_rect(Affine::rotate(0.2), 8., 8., 1.).is_none());
+        assert!(axis_aligned_rect(Affine::IDENTITY, f64::INFINITY, 8., 1.).is_none());
     }
 
     #[test]
@@ -813,7 +917,8 @@ mod tests {
         let mut fractional = DrawShape::rect(2, Bounds::new(0.25, 1.5, 6., 5.), 0x226688);
         fractional.primitive = Primitive::Rect { radius: 0. };
         let rounded = DrawShape::rect(3, Bounds::new(4., 1., 8., 9.), 0x7833aa);
-        let scene = Rc::new(CanvasScene::new(vec![square, fractional, rounded]).unwrap());
+        let interior = DrawShape::rect(4, Bounds::new(4.125, 3.125, 3., 1.), 0x85e879);
+        let scene = Rc::new(CanvasScene::new(vec![square, fractional, rounded, interior]).unwrap());
         let engine = crate::Engine::new(move |_| {
             Node::widget(Widget::Canvas)
                 .style(Style::column())
@@ -831,11 +936,17 @@ mod tests {
             *coverage = (i % 256) as u8;
         }
 
-        for (origin, radius, alpha) in [(2., 0., 1.), (2.125, 0., 1.), (2., 2., 1.), (2., 0., 0.6)]
-        {
+        for (origin, radius, alpha, clipped) in [
+            (2., 0., 1., false),
+            (2.125, 0., 1., false),
+            (2., 2., 1., false),
+            (2., 2., 1., true),
+            (2., 2., 0.6, true),
+        ] {
             let scale = 2.;
             b.rect = vello::kurbo::Rect::new(origin, 2., origin + 10., 9.);
             b.node.style.radius = radius;
+            b.node.style.clip = clipped;
             let clip_path = path(b.rect, radius, scale);
             for parent in [None, Some(&parent)] {
                 let mut mask = Mask::new(32, 24).unwrap();
@@ -843,6 +954,13 @@ mod tests {
                 if let Some(parent) = parent {
                     for (coverage, parent) in mask.data_mut().iter_mut().zip(parent.data()) {
                         *coverage = ((*coverage as u16 * *parent as u16) / 255) as u8;
+                    }
+                }
+                if clipped {
+                    let mut repeated = Mask::new(32, 24).unwrap();
+                    repeated.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+                    for (coverage, own) in mask.data_mut().iter_mut().zip(repeated.data()) {
+                        *coverage = (u16::from(*coverage) * u16::from(*own) / 255) as u8;
                     }
                 }
                 let mut expected = Pixmap::new(32, 24).unwrap();
@@ -864,13 +982,101 @@ mod tests {
                 }
                 let mut actual = CpuRenderer::new(32, 24);
                 actual.pixmap.fill(color(0x102030, 1.));
-                actual.paint_canvas(&b, &mut text, scale, &clip_path, parent, alpha);
+                actual.paint_canvas(
+                    &b,
+                    &mut text,
+                    scale,
+                    CanvasClip {
+                        path: &clip_path,
+                        ancestor: parent,
+                        retain_pixels: false,
+                    },
+                    alpha,
+                );
                 assert!(
                     actual.pixmap.data() == expected.data(),
-                    "origin {origin}, radius {radius}, alpha {alpha}, parent mask {}",
+                    "origin {origin}, radius {radius}, alpha {alpha}, repeated clip {clipped}, parent mask {}",
                     parent.is_some()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn retained_canvas_rows_match_full_rasterization_after_edits() {
+        let scene = CanvasScene::new(vec![
+            DrawShape::rect(1, Bounds::new(24.125, 22., 20., 14.), 0xf2ab70),
+            DrawShape::rect(2, Bounds::new(43., 28., 24., 20.), 0xb5f36b),
+            DrawShape::rect(3, Bounds::new(16., 67., 54., 26.), 0x64b5f6),
+            DrawShape::rect(4, Bounds::new(-6., 64., 22., 40.), 0xc98a6e),
+        ])
+        .unwrap();
+        let scenes = Rc::new([
+            Rc::new(scene.translate_shape(1, 0., 0.).unwrap()),
+            Rc::new(scene.translate_shape(1, 16., 3.125).unwrap()),
+            Rc::new(scene.translate_shape(1, 76., 3.125).unwrap()),
+        ]);
+        let engine = crate::Engine::new({
+            let scenes = scenes.clone();
+            move |_| {
+                Node::widget(Widget::Canvas)
+                    .style(Style::column().clip().radius(10.).background(0x102030))
+                    .drawing(scenes[0].clone())
+                    .into()
+            }
+        });
+        let bounds = vello::kurbo::Rect::new(8., 4., 128., 112.);
+        let mut b = BoxNode {
+            node: engine.runtime.snapshot().children.remove(0),
+            rect: bounds,
+            children: Vec::new(),
+        };
+        let mut actual = CpuRenderer::new(300, 240);
+        let mut text = TextEngine::default();
+        for (index, camera, scale) in [
+            (0, Camera::default(), 2.),
+            (1, Camera::default(), 2.),
+            (1, Camera::default(), 2.),
+            (2, Camera::default(), 2.),
+            (
+                2,
+                Camera {
+                    x: 8.,
+                    y: 4.,
+                    zoom: 1.25,
+                },
+                2.,
+            ),
+            (1, Camera::default(), 1.),
+        ] {
+            b.node.drawing = Some(scenes[index].clone());
+            b.node.camera = camera;
+            if index == 1 && scale == 2. {
+                let clip = path(bounds, 10., scale);
+                let ids = scenes[index].visible(camera, bounds.width(), bounds.height());
+                let frame = CanvasFrame::prepare(
+                    actual.canvas_raster.as_ref(),
+                    &actual.pixmap,
+                    &b,
+                    scale,
+                    clip.bounds(),
+                    &scenes[index],
+                    &ids,
+                )
+                .unwrap();
+                assert!(
+                    !frame.paints(2),
+                    "an unrelated interior row should be reused"
+                );
+                assert!(frame.paints(3), "the edge must always be painted");
+            }
+            let mut expected = CpuRenderer::new(300, 240);
+            expected.draw(&b, &mut text, 300, 240, scale);
+            actual.draw(&b, &mut text, 300, 240, scale);
+            assert!(
+                actual.pixmap.data() == expected.pixmap.data(),
+                "scene {index}, camera {camera:?}, scale {scale}"
+            );
         }
     }
 }

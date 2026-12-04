@@ -301,7 +301,15 @@ pub fn project(engine: &Engine, scale: f64) -> TreeUpdate {
             accessible.set_description(descriptions.join(" "));
         }
         if let Some((position, _)) = node.position {
-            accessible.set_position_in_set(position.saturating_sub(1));
+            let index = position.saturating_sub(1);
+            if node.role == "row" {
+                accessible.set_row_index(index);
+            } else {
+                accessible.set_position_in_set(index);
+            }
+        }
+        if let Some(count) = node.control.row_count {
+            accessible.set_row_count(count);
         }
         if let Some(total) = node
             .children
