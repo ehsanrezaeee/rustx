@@ -1,6 +1,6 @@
 //! Portable retained drawing data. Backend geometry is derived from these values.
 use kurbo::{BezPath, Rect, RoundedRect, Shape, Stroke, StrokeOpts};
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Bounds {
     pub x0: f64,
@@ -221,22 +221,53 @@ impl DrawShape {
         }
     }
 }
-#[derive(Debug)]
+// The index and unchanged pages are shared by all retained snapshots.
+const PAGE: usize = 64;
+type Cell = (i64, i64);
+type Buckets = HashMap<Cell, Arc<Vec<usize>>>;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Cells {
+    first: Cell,
+    last: Cell,
+}
+impl Cells {
+    fn new(b: Bounds) -> Self {
+        let cell = |x: f64, y: f64| ((x / 256.).floor() as i64, (y / 256.).floor() as i64);
+        Self {
+            first: cell(b.x0, b.y0),
+            last: cell(b.x1, b.y1),
+        }
+    }
+    fn count(self) -> i64 {
+        (self.last.0 - self.first.0 + 1).saturating_mul(self.last.1 - self.first.1 + 1)
+    }
+    fn keys(self) -> impl Iterator<Item = Cell> {
+        (self.first.0..=self.last.0)
+            .flat_map(move |x| (self.first.1..=self.last.1).map(move |y| (x, y)))
+    }
+    fn indexed(self) -> Option<Self> {
+        (self.count() <= 64).then_some(self)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct CanvasScene {
-    shapes: Vec<DrawShape>,
-    buckets: HashMap<(i64, i64), Vec<usize>>,
-    large: Vec<usize>,
+    pages: Vec<Arc<Vec<DrawShape>>>,
+    by_id: Arc<HashMap<u64, usize>>,
+    buckets: Arc<Buckets>,
+    large: Arc<Vec<usize>>,
 }
 impl CanvasScene {
     pub fn new(shapes: Vec<DrawShape>) -> Result<Self, &'static str> {
         if shapes.len() > 100_000 {
             return Err("drawing limit: 100,000 shapes");
         }
-        let mut seen = HashSet::new();
-        let mut buckets: HashMap<_, Vec<_>> = HashMap::new();
+        let mut by_id = HashMap::with_capacity(shapes.len());
+        let mut buckets = Buckets::new();
         let mut large = vec![];
         for (i, s) in shapes.iter().enumerate() {
-            if !seen.insert(s.id)
+            if by_id.insert(s.id, i).is_some()
                 || !s.bounds.valid()
                 || !s.transform.0.iter().all(|v| v.is_finite())
                 || s.transform.inverse_point(0., 0.).is_none()
@@ -282,78 +313,100 @@ impl CanvasScene {
             if !b.valid() {
                 return Err("invalid transformed bounds");
             }
-            let (x0, y0, x1, y1) = (
-                (b.x0 / 256.).floor() as i64,
-                (b.y0 / 256.).floor() as i64,
-                (b.x1 / 256.).floor() as i64,
-                (b.y1 / 256.).floor() as i64,
-            );
-            if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 64 {
-                large.push(i);
-            } else {
-                for x in x0..=x1 {
-                    for y in y0..=y1 {
-                        buckets.entry((x, y)).or_default().push(i);
-                    }
+            if let Some(cells) = Cells::new(b).indexed() {
+                for key in cells.keys() {
+                    Arc::make_mut(buckets.entry(key).or_default()).push(i);
                 }
+            } else {
+                large.push(i);
             }
         }
+        let mut items = shapes.into_iter();
+        let pages = (0..by_id.len().div_ceil(PAGE))
+            .map(|_| Arc::new(items.by_ref().take(PAGE).collect()))
+            .collect();
         Ok(Self {
-            shapes,
-            buckets,
-            large,
+            pages,
+            by_id: Arc::new(by_id),
+            buckets: Arc::new(buckets),
+            large: Arc::new(large),
         })
     }
     pub fn export_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&serde_json::json!({"version":1,"shapes":self.shapes}))
+        let shapes = self
+            .pages
+            .iter()
+            .flat_map(|page| page.iter())
+            .collect::<Vec<_>>();
+        serde_json::to_string(&serde_json::json!({"version":1,"shapes":shapes}))
     }
     pub fn len(&self) -> usize {
-        self.shapes.len()
+        self.by_id.len()
     }
     /// Return a new retained scene with one object's world translation changed.
     pub fn translate_shape(&self, id: u64, dx: f64, dy: f64) -> Result<Self, &'static str> {
         if !dx.is_finite() || !dy.is_finite() {
             return Err("invalid translation");
         }
-        let mut shapes = self.shapes.clone();
-        let Some(shape) = shapes.iter_mut().find(|shape| shape.id == id) else {
-            return Err("unknown shape");
-        };
+        let &i = self.by_id.get(&id).ok_or("unknown shape")?;
+        let mut next = self.clone();
+        let shape = &mut Arc::make_mut(&mut next.pages[i / PAGE])[i % PAGE];
+        let old = Cells::new(shape.paint_bounds()).indexed();
         shape.transform.0[4] += dx;
         shape.transform.0[5] += dy;
-        Self::new(shapes)
+        let bounds = shape.paint_bounds();
+        if !bounds.valid() {
+            return Err("invalid transformed bounds");
+        }
+        let new = Cells::new(bounds).indexed();
+        if old != new {
+            let buckets = Arc::make_mut(&mut next.buckets);
+            if let Some(cells) = old {
+                for key in cells.keys() {
+                    let members = Arc::make_mut(buckets.get_mut(&key).expect("indexed shape"));
+                    members.retain(|&index| index != i);
+                    if members.is_empty() {
+                        buckets.remove(&key);
+                    }
+                }
+            } else {
+                Arc::make_mut(&mut next.large).retain(|&index| index != i);
+            }
+            if let Some(cells) = new {
+                for key in cells.keys() {
+                    Arc::make_mut(buckets.entry(key).or_default()).push(i);
+                }
+            } else {
+                Arc::make_mut(&mut next.large).push(i);
+            }
+        }
+        Ok(next)
     }
     pub fn is_empty(&self) -> bool {
-        self.shapes.is_empty()
+        self.pages.is_empty()
     }
     pub fn shape(&self, index: usize) -> &DrawShape {
-        &self.shapes[index]
+        &self.pages[index / PAGE][index % PAGE]
     }
     pub fn query(&self, b: Bounds) -> Vec<usize> {
         if !b.valid() {
             return vec![];
         }
-        let (x0, y0, x1, y1) = (
-            (b.x0 / 256.).floor() as i64,
-            (b.y0 / 256.).floor() as i64,
-            (b.x1 / 256.).floor() as i64,
-            (b.y1 / 256.).floor() as i64,
-        );
-        let mut ids = self.large.clone();
-        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 4096 {
-            ids = (0..self.len()).collect();
+        let cells = Cells::new(b);
+        let mut ids = if cells.count() > 4096 {
+            (0..self.len()).collect()
         } else {
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    if let Some(v) = self.buckets.get(&(x, y)) {
-                        ids.extend(v);
-                    }
+            let mut ids = self.large.as_ref().clone();
+            for key in cells.keys() {
+                if let Some(v) = self.buckets.get(&key) {
+                    ids.extend_from_slice(v);
                 }
             }
-        }
+            ids
+        };
         ids.sort_unstable();
         ids.dedup();
-        ids.retain(|i| self.shapes[*i].paint_bounds().intersects(b));
+        ids.retain(|i| self.shape(*i).paint_bounds().intersects(b));
         ids
     }
     pub fn visible(&self, camera: Camera, width: f64, height: f64) -> Vec<usize> {
@@ -376,7 +429,7 @@ impl CanvasScene {
             .iter()
             .rev()
             .find_map(|i| {
-                let s = &self.shapes[*i];
+                let s = self.shape(*i);
                 let p = s.transform.inverse_point(x, y)?;
                 let path = s.path();
                 let point = kurbo::Point::new(p.0, p.1);
@@ -402,6 +455,50 @@ impl CanvasScene {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn incremental_moves_match_rebuilding_the_scene() {
+        let mut shapes: Vec<_> = (0..130)
+            .map(|i| DrawShape::rect(1000 + i, Bounds::new(i as f64 * 20., 0., 18., 18.), 0))
+            .collect();
+        shapes[0].bounds = Bounds::new(0., 0., 2040., 2040.);
+        let original = CanvasScene::new(shapes.clone()).unwrap();
+        let mut scene = original.clone();
+        let initial = scene.export_json().unwrap();
+        for (index, dx, dy) in [
+            (65, 1., 1.),
+            (65, -1320., -50.),
+            (65, 99., 50.),
+            (0, 20., 10.),
+            (0, -20., -10.),
+            (129, -2500., 0.),
+        ] {
+            let s = &mut shapes[index];
+            s.transform.0[4] += dx;
+            s.transform.0[5] += dy;
+            scene = scene.translate_shape(s.id, dx, dy).unwrap();
+            let full = CanvasScene::new(shapes.clone()).unwrap();
+            assert_eq!(scene.export_json().unwrap(), full.export_json().unwrap());
+            for x in [-12., 85., 300., 1310., 2050., 2588.] {
+                for y in [-42., 8., 1999.] {
+                    let b = Bounds::new(x, y, 32., 32.);
+                    assert_eq!(scene.query(b), full.query(b));
+                    assert_eq!(
+                        scene.hit(Camera::default(), x, y),
+                        full.hit(Camera::default(), x, y)
+                    );
+                }
+            }
+            assert!(Arc::ptr_eq(&original.by_id, &scene.by_id));
+        }
+        assert_eq!(original.export_json().unwrap(), initial);
+        assert!(scene.translate_shape(1000, 1e12, 0.).is_err());
+        assert!(scene.translate_shape(1000, f64::NAN, 0.).is_err());
+        assert!(scene.translate_shape(999, 0., 0.).is_err());
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub enum CanvasEvent {
     Pan { dx: f64, dy: f64 },

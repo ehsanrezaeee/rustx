@@ -42,6 +42,11 @@ pub const MAX_HOST_ID: u64 = 9_007_199_254_740_991;
 #[derive(Clone, Default)]
 pub struct NodeRef(Rc<Cell<Option<NodeId>>>);
 impl NodeRef {
+    fn clear_if_bound(&self, id: NodeId) {
+        if self.get() == Some(id) {
+            self.0.set(None);
+        }
+    }
     pub fn get(&self) -> Option<NodeId> {
         self.0.get()
     }
@@ -725,7 +730,7 @@ fn dispose(i: &Rc<RefCell<Inner>>, m: &Mount) {
     let (children, id) = {
         let b = m.borrow();
         if let Some(r) = &b.node.node_ref {
-            r.0.set(None);
+            r.clear_if_bound(b.id);
         }
         (b.children.clone(), b.scope.id)
     };
@@ -813,7 +818,7 @@ fn reconcile(
         {
             let b = m.borrow();
             if let Some(r) = &b.node.node_ref {
-                r.0.set(None);
+                r.clear_if_bound(b.id);
             }
             if let Some(r) = &node.node_ref {
                 r.0.set(Some(b.id));
@@ -1208,13 +1213,13 @@ impl Runtime {
         self.dispatch(id, event).handled
     }
     pub fn input(&mut self, id: u64, value: String, composing: bool) -> bool {
-        if !self
-            .find(id)
-            .is_some_and(|n| !n.control.disabled && !n.control.read_only)
-        {
+        let Some(node) = self.input_target(id) else {
+            return false;
+        };
+        if node.control.read_only {
             return false;
         }
-        if let Some(editor) = self.editor(id) {
+        if let Some(editor) = node.editing {
             if editor.value() != value {
                 let end = value.encode_utf16().count();
                 if editor.sync(value.clone(), end, end, composing).is_err() {
@@ -1250,12 +1255,9 @@ impl Runtime {
         focus_utf16: usize,
         composing: bool,
     ) -> bool {
-        let Some(node) = self.find(id) else {
+        let Some(node) = self.input_target(id) else {
             return false;
         };
-        if node.control.disabled {
-            return false;
-        }
         let old = node
             .editing
             .as_ref()
@@ -1298,6 +1300,32 @@ impl Runtime {
         self.pointer_captures.remove(&pointer_id).is_some()
     }
 
+    fn active_modal(m: &Mount) -> Option<NodeId> {
+        let b = m.borrow();
+        if b.node.control.hidden {
+            return None;
+        }
+        b.children
+            .iter()
+            .rev()
+            .find_map(Self::active_modal)
+            .or_else(|| b.node.control.modal.then_some(b.id))
+    }
+    // Validate before touching the editor. Dispatch checks alone happen too late.
+    fn input_target(&self, id: NodeId) -> Option<Node> {
+        fn find(m: &Mount, id: NodeId, modal: Option<NodeId>) -> Option<Node> {
+            let b = m.borrow();
+            if b.node.control.hidden || b.node.control.disabled {
+                return None;
+            }
+            let modal = modal.filter(|&active| active != b.id);
+            if b.id == id {
+                return modal.is_none().then(|| b.node.clone());
+            }
+            b.children.iter().find_map(|child| find(child, id, modal))
+        }
+        find(&self.root, id, Self::active_modal(&self.root))
+    }
     fn node_path(&self, target: NodeId) -> Vec<(NodeId, Node)> {
         fn path(m: &Mount, id: NodeId, out: &mut Vec<(NodeId, Node)>) -> bool {
             let b = m.borrow();
@@ -1394,18 +1422,7 @@ impl Runtime {
                 ..Default::default()
             };
         }
-        fn modal(m: &Mount) -> Option<NodeId> {
-            let b = m.borrow();
-            if b.node.control.hidden {
-                return None;
-            }
-            b.children
-                .iter()
-                .rev()
-                .find_map(modal)
-                .or_else(|| b.node.control.modal.then_some(b.id))
-        }
-        let active_modal = modal(&self.root);
+        let active_modal = Self::active_modal(&self.root);
         if let Some(modal) = active_modal {
             if !nodes.iter().any(|(id, _)| *id == modal)
                 && !matches!(
@@ -1760,6 +1777,64 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_key_preserves_the_new_node_ref() {
+        let r = NodeRef::default();
+        let r2 = r.clone();
+        let mut rt = Runtime::new(move |cx| {
+            let k = cx.signal(1);
+            let b = k.clone();
+            let r = r2.clone();
+            Node::fragment(vec![
+                Node::widget(Widget::Button)
+                    .id("change")
+                    .on_click(move |_| {
+                        b.set(2).unwrap();
+                    }),
+                dynamic(move || {
+                    Node::new(Kind::Div)
+                        .key(k.get())
+                        .id("box")
+                        .node_ref(r.clone())
+                }),
+            ])
+        });
+        let first = r.get().unwrap();
+        rt.click_id("change");
+        rt.flush();
+        assert_eq!(r.get(), Some(rt.snapshot().find("box").unwrap().id));
+        assert_ne!(r.get(), Some(first));
+        drop(rt);
+        assert_eq!(r.get(), None);
+    }
+    #[test]
+    fn blocked_input_leaves_the_editor_unchanged() {
+        for (disabled, hidden, modal) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let editor = Editor::new("orig");
+            let field = Node::widget(Widget::TextInput)
+                .id("field")
+                .editing(editor.clone());
+            let mut rt = Runtime::new(move |_| {
+                Node::fragment(vec![
+                    Node::new(Kind::Div)
+                        .disabled(disabled)
+                        .hidden(hidden)
+                        .children(vec![field.clone()]),
+                    Node::new(Kind::Div).modal(modal),
+                ])
+            });
+            let id = rt.snapshot().find("field").unwrap().id;
+            assert!(!rt.input(id, "changed".into(), true));
+            assert!(!rt.edit_sync(id, "changed".into(), 7, 7, true));
+            assert_eq!(editor.value(), "orig");
+            assert!(!editor.is_composing());
+        }
+    }
 
     struct ReadsSignal(Signal<u32>);
 

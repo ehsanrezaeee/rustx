@@ -1162,7 +1162,13 @@ impl Engine {
             return false;
         }
         let node = *nodes.last().unwrap();
-        if node.control.disabled || node.control.hidden {
+        // A queued host key can arrive after an ancestor was hidden or a
+        // dialog took focus. Reject it before the default mutates the editor.
+        if nodes.iter().any(|n| n.control.disabled || n.control.hidden)
+            || self
+                .modal
+                .is_some_and(|modal| !nodes.iter().any(|n| n.id == modal))
+        {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1470,6 +1476,38 @@ mod focus_tests {
 
     fn button(id: &str) -> Node {
         Node::widget(Widget::Button).id(id).value(id)
+    }
+
+    #[test]
+    fn queued_keys_cannot_edit_hidden_fields_or_background_dialog_content() {
+        let mut engine = Engine::new(|_| {
+            let field = |id: &str| {
+                Node::widget(Widget::TextInput)
+                    .id(id)
+                    .editing(rustx_core::Editor::new("safe"))
+            };
+            Node::widget(Widget::Column).children(vec![
+                field("background"),
+                Node::widget(Widget::Column).modal(true).children(vec![
+                    Node::widget(Widget::Column)
+                        .hidden(true)
+                        .children(vec![field("hidden")]),
+                    field("visible"),
+                ]),
+            ])
+        });
+        engine.frame(600., 500., 1.);
+        let tree = engine.runtime.snapshot();
+        for name in ["background", "hidden"] {
+            let id = tree.find(name).unwrap().id;
+            engine.runtime.editor(id).unwrap().select_all();
+            assert!(!engine.key_target(id, "Delete", false, false, false, false));
+            assert_eq!(engine.runtime.edit_value(id).as_deref(), Some("safe"));
+        }
+        let id = tree.find("visible").unwrap().id;
+        engine.runtime.editor(id).unwrap().select_all();
+        assert!(engine.key_target(id, "Delete", false, false, false, false));
+        assert_eq!(engine.runtime.edit_value(id).as_deref(), Some(""));
     }
 
     #[test]

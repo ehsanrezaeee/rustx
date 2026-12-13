@@ -317,9 +317,7 @@ async function mountHost() {
     activeDevice = null;
     device?.destroy();
     if (instance) app.dispose_app?.();
-    disposal = pendingGPU
-      ? pendingGPU.catch(() => {}).then(() => app.drop_gpu())
-      : Promise.resolve();
+    disposal = pendingGPU ? pendingGPU.catch(() => {}) : Promise.resolve();
     const replacement = canvas.cloneNode();
     canvas.replaceWith(replacement);
     canvas = replacement;
@@ -362,6 +360,7 @@ async function mountHost() {
         }
         renderer = 'gpu';
       } catch (e) {
+        if (disposed) return { dispose };
         reason = 'GPU initialization failed; software mode active.';
         app.drop_gpu();
         activeDevice?.destroy();

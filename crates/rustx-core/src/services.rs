@@ -166,11 +166,17 @@ struct Envelope {
     error: Option<ServiceError>,
 }
 type Callback = Rc<dyn Fn(Result<ServiceValue, ServiceError>)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subscription {
+    Location,
+    Stream,
+    Socket,
+}
 struct Pending {
     scope: Scope,
     cleanup: u64,
     callback: Callback,
-    persistent: bool,
+    subscription: Option<Subscription>,
 }
 struct Inner {
     next: u64,
@@ -239,6 +245,19 @@ impl ServiceClient {
         if !scope.is_alive() {
             return Err(ServiceError::Cancelled);
         }
+        let subscription = match operation {
+            ServiceOperation::WatchLocation => Some(Subscription::Location),
+            ServiceOperation::StreamOpen { .. } => Some(Subscription::Stream),
+            ServiceOperation::SocketOpen { .. } => Some(Subscription::Socket),
+            ServiceOperation::Cancel { .. }
+            | ServiceOperation::StreamRead { .. }
+            | ServiceOperation::SocketSend { .. }
+            | ServiceOperation::SocketClose { .. } => return Err(ServiceError::Invalid),
+            _ => None,
+        };
+        if subscription.is_some() != persistent {
+            return Err(ServiceError::Invalid);
+        }
         let id = {
             let mut inner = self.0.borrow_mut();
             if let Some(caps) = &inner.capabilities {
@@ -298,7 +317,7 @@ impl ServiceClient {
                     scope: scope.clone(),
                     cleanup: 0,
                     callback,
-                    persistent,
+                    subscription,
                 },
             );
             inner.queue.push(ServiceCommand {
@@ -324,21 +343,27 @@ impl ServiceClient {
             self.cancel(*resource);
             return Ok(());
         }
-        match &operation {
-            ServiceOperation::Cancel { .. } | ServiceOperation::StreamRead { .. } => {}
-            ServiceOperation::SocketSend { bytes, .. } if bytes.len() <= 65_536 => {}
-            ServiceOperation::SocketClose { reason, code, .. }
-                if reason.len() <= 123 && (*code == 1000 || (3000..=4999).contains(code)) => {}
-            _ => return Err(ServiceError::Invalid),
-        }
-        let mut inner = self.0.borrow_mut();
-        let resource = match &operation {
-            ServiceOperation::StreamRead { resource }
-            | ServiceOperation::SocketSend { resource, .. }
-            | ServiceOperation::SocketClose { resource, .. } => *resource,
+        let (resource, required) = match &operation {
+            ServiceOperation::StreamRead { resource } => (*resource, Subscription::Stream),
+            ServiceOperation::SocketSend {
+                resource, bytes, ..
+            } if bytes.len() <= 65_536 => (*resource, Subscription::Socket),
+            ServiceOperation::SocketClose {
+                resource,
+                reason,
+                code,
+            } if reason.len() <= 123 && (*code == 1000 || (3000..=4999).contains(code)) => {
+                (*resource, Subscription::Socket)
+            }
             _ => return Err(ServiceError::Invalid),
         };
-        if !inner.pending.contains_key(&resource) {
+        let mut inner = self.0.borrow_mut();
+        if inner
+            .pending
+            .get(&resource)
+            .and_then(|pending| pending.subscription)
+            != Some(required)
+        {
             return Err(ServiceError::Invalid);
         }
         if inner.queue.len() >= MAX_SERVICE_CALLS {
@@ -424,7 +449,7 @@ impl ServiceClient {
                 return false;
             }
             let callback = p.callback.clone();
-            let terminal = !p.persistent
+            let terminal = p.subscription.is_none()
                 || result.is_err()
                 || matches!(
                     &result,
@@ -438,7 +463,7 @@ impl ServiceClient {
             (callback, removed)
         };
         if let Some(p) = removed {
-            if p.persistent && result.is_err() {
+            if p.subscription.is_some() && result.is_err() {
                 self.0.borrow_mut().cancellations.insert(id);
             }
             p.scope.remove_cleanup(p.cleanup);
@@ -479,22 +504,13 @@ impl ServiceClient {
             result: None,
             waker: None,
         }));
-        let out = state.clone();
+        let out = crate::host::ReplyGuard::new(state.clone(), ServiceError::Cancelled);
         let id = self.call(
             scope,
             ServiceOperation::Timer {
                 delay_ms: delay.as_millis().clamp(1, 60_000) as u32,
             },
-            move |result| {
-                let waker = {
-                    let mut state = out.borrow_mut();
-                    state.result = Some(result);
-                    state.waker.take()
-                };
-                if let Some(w) = waker {
-                    w.wake();
-                }
-            },
+            move |result| out.complete(result),
         );
         let id = match id {
             Ok(id) => Some(id),
@@ -523,10 +539,7 @@ impl ServiceClient {
         })
     }
 }
-struct ServiceFutureState {
-    result: Option<Result<ServiceValue, ServiceError>>,
-    waker: Option<std::task::Waker>,
-}
+type ServiceFutureState = crate::host::FutureState<ServiceValue, ServiceError>;
 pub struct ServiceFuture {
     client: ServiceClient,
     id: Option<u64>,
@@ -556,6 +569,126 @@ impl Drop for ServiceFuture {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use crate::*;
+    #[test]
+    fn dropping_a_scoped_task_can_reenter_the_queue() {
+        struct Check(TaskQueue);
+        impl Drop for Check {
+            fn drop(&mut self) {
+                let _ = self.0.pending();
+            }
+        }
+        let q = TaskQueue::default();
+        let rt = Runtime::new(move |cx| {
+            let guard = Check(q.clone());
+            q.spawn(&cx, async move {
+                std::future::pending::<()>().await;
+                drop(guard);
+            })
+            .unwrap();
+            Node::fragment(vec![])
+        });
+        drop(rt)
+    }
+
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    #[test]
+    fn scope_disposal_wakes_http_and_timer_futures() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct Counter(AtomicUsize);
+        impl std::task::Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Counter(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let rt = Runtime::new(|_| Node::text("hello"));
+        let scope = rt.scope_for_node(rt.snapshot().id).unwrap();
+        let h = HttpClient::default();
+        h.connect(HostCapabilities::get_cancel()).unwrap();
+        let s = ServiceClient::default();
+        let mut http = Box::pin(h.request("GET", "/local").send(&scope));
+        let mut sleep = Box::pin(s.sleep(&scope, std::time::Duration::from_secs(2)));
+        let mut cx = Context::from_waker(&waker);
+        let first = http.as_mut().poll(&mut cx);
+        assert!(first.is_pending() && sleep.as_mut().poll(&mut cx).is_pending());
+        h.drain();
+        s.drain();
+        drop(rt);
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        assert_eq!((h.pending(), s.pending()), (0, 0));
+        let a = http.as_mut().poll(&mut cx);
+        let b = sleep.as_mut().poll(&mut cx);
+        assert!(
+            matches!(a, Poll::Ready(Err(HostError::Cancelled)))
+                && matches!(b, Poll::Ready(Err(ServiceError::Cancelled)))
+        );
+    }
+    #[test]
+    fn location_watch_requires_a_subscription() {
+        let rt = Runtime::new(|_| Node::text("hello"));
+        let scope = rt.scope_for_node(rt.snapshot().id).unwrap();
+        let s = ServiceClient::default();
+        assert!(matches!(
+            s.call(&scope, ServiceOperation::WatchLocation, |_| {}),
+            Err(ServiceError::Invalid)
+        ));
+    }
+    #[test]
+    fn commands_require_the_correct_resource_kind() {
+        let runtime = Runtime::new(|_| Node::text("hello"));
+        let scope = runtime.scope_for_node(runtime.snapshot().id).unwrap();
+        let client = ServiceClient::default();
+        let resource = client
+            .subscribe(
+                &scope,
+                ServiceOperation::SocketOpen {
+                    url: "ws://localhost".into(),
+                    protocols: vec![],
+                },
+                |_| {},
+            )
+            .unwrap();
+        client.drain();
+        assert_eq!(
+            client.command(ServiceOperation::StreamRead { resource }),
+            Err(ServiceError::Invalid)
+        );
+        assert_eq!(
+            client.call(&scope, ServiceOperation::StreamRead { resource }, |_| {}),
+            Err(ServiceError::Invalid)
+        );
+        assert!(client.drain().is_empty());
+        client
+            .command(ServiceOperation::SocketSend {
+                resource,
+                bytes: vec![42],
+                text: false,
+            })
+            .unwrap();
+        assert_eq!(client.drain().len(), 1);
+    }
+
+    #[test]
+    fn timer_rejects_a_persistent_subscription() {
+        let rt = Runtime::new(|_| Node::text("hello"));
+        let scope = rt.scope_for_node(rt.snapshot().id).unwrap();
+        let s = ServiceClient::default();
+        assert!(matches!(
+            s.subscribe(&scope, ServiceOperation::Timer { delay_ms: 1 }, |_| {}),
+            Err(ServiceError::Invalid)
+        ));
+    }
+}
 /// A scope-owned local future queue, polled after events and service completions.
 /// Pending tasks do not request animation frames. Hosts pump this queue when waking.
 #[derive(Clone, Default)]
@@ -592,7 +725,9 @@ impl TaskQueue {
         let weak = Rc::downgrade(&self.0);
         let cleanup = scope.on_cleanup(move || {
             if let Some(inner) = weak.upgrade() {
-                inner.borrow_mut().tasks.remove(&id);
+                let retired = inner.borrow_mut().tasks.remove(&id);
+                // User-defined future destructors may call back into this queue.
+                drop(retired);
             }
         });
         self.0

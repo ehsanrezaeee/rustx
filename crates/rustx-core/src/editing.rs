@@ -385,6 +385,11 @@ impl Editor {
         if m.current.value.len() - range.len() + text.len() > MAX_EDIT_BYTES {
             return Err(EditError::TooLarge);
         }
+        if range.is_empty() && text.is_empty() {
+            return Ok(());
+        }
+        // An independent edit must not leave a marked span into the old text.
+        Self::finish_composition(&mut m);
         Self::remember(&mut m);
         m.current.value.replace_range(range.clone(), text);
         // Insertion/deletion can join graphemes across the edited range, such
@@ -501,13 +506,19 @@ impl Editor {
         {
             return Err(EditError::InvalidSelection);
         }
-        self.composition_start()?;
         let mut m = self.0.borrow_mut();
-        let start = m.composition.as_ref().unwrap().selection.range().start;
+        if m.read_only {
+            return Err(EditError::ReadOnly);
+        }
         let range = m.preedit.unwrap_or(m.current.selection).range();
         if m.current.value.len() - range.len() + text.len() > MAX_EDIT_BYTES {
             return Err(EditError::TooLarge);
         }
+        // Validate first so a rejected first update cannot enter composition.
+        if m.composition.is_none() {
+            m.composition = Some(m.current.clone());
+        }
+        let start = range.start;
         m.current.value.replace_range(range, text);
         // Preedit can join a grapheme with adjoining text. Keep the visible
         // selection on grapheme boundaries while retaining the replacement span for
@@ -570,6 +581,7 @@ impl Editor {
         if m.read_only {
             return false;
         }
+        Self::finish_composition(&mut m);
         if let Some(after) = m.redo.pop() {
             let current = std::mem::replace(&mut m.current, after);
             m.undo.push(current);
@@ -589,6 +601,43 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_delete_preserves_redo() {
+        let e = Editor::new("");
+        e.insert("a").unwrap();
+        assert!(e.undo());
+        e.delete_backward().unwrap();
+        e.delete_forward().unwrap();
+        assert!(e.redo());
+        assert_eq!(e.value(), "a");
+    }
+    #[test]
+    fn independent_edit_finishes_the_previous_preedit() {
+        let e = Editor::new("");
+        e.composition_update("abc").unwrap();
+        e.select_all();
+        e.insert("z").unwrap();
+        e.composition_update("def").unwrap();
+        assert_eq!(e.value(), "zdef");
+        e.composition_cancel();
+        assert_eq!(e.value(), "z");
+        assert!(e.undo());
+        assert_eq!(e.value(), "abc");
+    }
+    #[test]
+    fn oversized_preedit_is_atomic() {
+        let e = Editor::new("x");
+        let oversized = "a".repeat(MAX_EDIT_BYTES);
+        assert!(e.composition_update(&oversized).is_err());
+        assert!(!e.is_composing());
+        e.composition_update("abc").unwrap();
+        let before = e.value();
+        assert!(e.composition_update(&oversized).is_err());
+        assert_eq!(e.value(), before);
+        e.composition_cancel();
+        assert_eq!(e.value(), "x");
+    }
 
     #[test]
     fn composition_selection_preserves_graphemes_and_replaces_the_full_preedit() {

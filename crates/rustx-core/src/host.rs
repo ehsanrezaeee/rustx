@@ -464,18 +464,9 @@ impl RequestBuilder {
             result: None,
             waker: None,
         }));
-        let out = state.clone();
+        let out = ReplyGuard::new(state.clone(), HostError::Cancelled);
         let client = self.client.clone();
-        let id = self.send_callback(scope, move |result| {
-            let wake = {
-                let mut s = out.borrow_mut();
-                s.result = Some(result);
-                s.waker.take()
-            };
-            if let Some(w) = wake {
-                w.wake();
-            }
-        });
+        let id = self.send_callback(scope, move |result| out.complete(result));
         HttpFuture {
             client,
             id,
@@ -539,14 +530,47 @@ pub struct MultipartPart {
     pub mime: String,
     pub bytes: Vec<u8>,
 }
-struct FutureState {
-    result: Option<Result<HttpResponse, HostError>>,
-    waker: Option<std::task::Waker>,
+pub(crate) struct FutureState<T, E> {
+    pub(crate) result: Option<Result<T, E>>,
+    pub(crate) waker: Option<std::task::Waker>,
+}
+
+// Disposal discards callbacks without invoking application code. A future can
+// outlive its owner, so dropping its pending callback must also wake the waiter.
+pub(crate) struct ReplyGuard<T, E> {
+    state: Rc<RefCell<FutureState<T, E>>>,
+    cancelled: std::cell::Cell<Option<E>>,
+}
+impl<T, E> ReplyGuard<T, E> {
+    pub(crate) fn new(state: Rc<RefCell<FutureState<T, E>>>, cancelled: E) -> Self {
+        Self {
+            state,
+            cancelled: std::cell::Cell::new(Some(cancelled)),
+        }
+    }
+    pub(crate) fn complete(&self, result: Result<T, E>) {
+        self.cancelled.take();
+        let wake = {
+            let mut state = self.state.borrow_mut();
+            state.result = Some(result);
+            state.waker.take()
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+impl<T, E> Drop for ReplyGuard<T, E> {
+    fn drop(&mut self) {
+        if let Some(error) = self.cancelled.take() {
+            self.complete(Err(error));
+        }
+    }
 }
 pub struct HttpFuture {
     client: HttpClient,
     id: u64,
-    state: Rc<RefCell<FutureState>>,
+    state: Rc<RefCell<FutureState<HttpResponse, HostError>>>,
     completed: bool,
 }
 impl std::future::Future for HttpFuture {

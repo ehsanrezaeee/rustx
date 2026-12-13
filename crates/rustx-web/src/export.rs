@@ -1,4 +1,98 @@
 //! Shared portable application bootstrap used by CLI-created projects.
+/// Keep asynchronous renderer ownership identical in the lab and scaffolds.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_renderer {
+    () => {
+        thread_local! {
+            static GPU: RefCell<Option<$crate::gpu::WebGpu>> = const { RefCell::new(None) };
+            static GENERATION: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+        }
+        fn next_generation() -> u64 {
+            GENERATION.with(|n| {
+                let next = n.get().wrapping_add(1);
+                n.set(next);
+                next
+            })
+        }
+        fn reset_renderer() {
+            next_generation();
+            GPU.with(|g| drop(g.borrow_mut().take()));
+        }
+        #[wasm_bindgen]
+        pub async fn init_gpu(canvas: $crate::HtmlCanvasElement) -> Result<(), JsValue> {
+            if APP.with(|app| app.borrow().is_none()) {
+                return Err(JsValue::from_str("Application disposed"));
+            }
+            let generation = next_generation();
+            let gpu = $crate::gpu::WebGpu::new(canvas)
+                .await
+                .map_err(|e| JsValue::from_str(&e))?;
+            if GENERATION.with(|n| n.get()) != generation {
+                gpu.destroy();
+                return Err(JsValue::from_str("Renderer initialization cancelled"));
+            }
+            GPU.with(|g| g.replace(Some(gpu)));
+            Ok(())
+        }
+        #[wasm_bindgen]
+        pub fn frame(w: f32, h: f32, dpr: f32) -> Result<bool, JsValue> {
+            APP.with(|a| {
+                let mut a = a.borrow_mut();
+                let a = a.as_mut().unwrap();
+                GPU.with(|g| {
+                    let mut g = g.borrow_mut();
+                    if let Some(g) = g.as_mut() {
+                        a.tasks.poll();
+                        let dirty = a.engine.frame(w, h, dpr as f64);
+                        if dirty {
+                            g.draw(
+                                &a.engine,
+                                (w * dpr).round().max(1.) as u32,
+                                (h * dpr).round().max(1.) as u32,
+                            )
+                            .map_err(|e| JsValue::from_str(&e))?;
+                        }
+                        Ok(dirty)
+                    } else {
+                        Ok(a.frame(w, h, dpr))
+                    }
+                })
+            })
+        }
+        #[wasm_bindgen]
+        pub fn drop_gpu() {
+            reset_renderer();
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.engine.invalidate();
+                }
+            });
+        }
+        #[wasm_bindgen]
+        pub fn invalidate() {
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.engine.invalidate();
+                }
+            });
+        }
+        #[wasm_bindgen]
+        pub fn destroy_gpu() {
+            GPU.with(|g| {
+                if let Some(g) = g.borrow().as_ref() {
+                    g.destroy();
+                }
+            });
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.engine.invalidate();
+                }
+            });
+        }
+    };
+}
+
 #[macro_export]
 macro_rules! export_app {
     ($root:path) => {
@@ -7,14 +101,13 @@ macro_rules! export_app {
             use std::cell::RefCell;
             use wasm_bindgen::prelude::*;
             use $crate::core::*;
-            use $crate::{gpu::WebGpu, WebApp};
+            use $crate::WebApp;
             thread_local! {
                 static APP: RefCell<Option<WebApp>> = const { RefCell::new(None) };
-                static GPU: RefCell<Option<WebGpu>> = const { RefCell::new(None) };
             }
             #[wasm_bindgen]
             pub fn dispose_app() {
-                GPU.with(|g| drop(g.borrow_mut().take()));
+                reset_renderer();
                 let app = APP.with(|a| a.borrow_mut().take());
                 drop(app);
             }
@@ -36,63 +129,14 @@ macro_rules! export_app {
                     cx.provide(queue.clone());
                     $root(cx)
                 });
-                GPU.with(|g| g.replace(None));
+                reset_renderer();
                 let mut app = WebApp::new(e, h);
                 app.services = services;
                 app.tasks = tasks;
                 APP.with(|a| a.replace(Some(app)));
                 Ok(())
             }
-            #[wasm_bindgen]
-            pub async fn init_gpu(canvas: $crate::HtmlCanvasElement) -> Result<(), JsValue> {
-                let gpu = WebGpu::new(canvas)
-                    .await
-                    .map_err(|e| JsValue::from_str(&e))?;
-                GPU.with(|g| g.replace(Some(gpu)));
-                Ok(())
-            }
-            #[wasm_bindgen]
-            pub fn frame(w: f32, h: f32, dpr: f32) -> Result<bool, JsValue> {
-                APP.with(|a| {
-                    let mut a = a.borrow_mut();
-                    let a = a.as_mut().unwrap();
-                    GPU.with(|g| {
-                        let mut g = g.borrow_mut();
-                        if let Some(g) = g.as_mut() {
-                            let dirty = a.engine.frame(w, h, dpr as f64);
-                            if dirty {
-                                g.draw(
-                                    &a.engine,
-                                    (w * dpr).round().max(1.) as u32,
-                                    (h * dpr).round().max(1.) as u32,
-                                )
-                                .map_err(|e| JsValue::from_str(&e))?;
-                            }
-                            Ok(dirty)
-                        } else {
-                            Ok(a.frame(w, h, dpr))
-                        }
-                    })
-                })
-            }
-            #[wasm_bindgen]
-            pub fn drop_gpu() {
-                GPU.with(|g| g.replace(None));
-                APP.with(|a| a.borrow_mut().as_mut().unwrap().engine.invalidate());
-            }
-            #[wasm_bindgen]
-            pub fn invalidate() {
-                APP.with(|a| a.borrow_mut().as_mut().unwrap().engine.invalidate());
-            }
-            #[wasm_bindgen]
-            pub fn destroy_gpu() {
-                GPU.with(|g| {
-                    if let Some(g) = g.borrow().as_ref() {
-                        g.destroy();
-                    }
-                });
-                APP.with(|a| a.borrow_mut().as_mut().unwrap().engine.invalidate());
-            }
+            $crate::export_renderer!();
             #[wasm_bindgen]
             pub fn set_theme(light: bool) {
                 APP.with(|a| {

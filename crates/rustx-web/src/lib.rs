@@ -48,16 +48,15 @@ impl WebApp {
             self.cpu.sync_images(&self.engine.painter);
             self.cpu.clear_color = self.engine.layout.theme.background;
             if let Some(b) = &self.engine.boxes {
-                self.cpu.draw(
+                let focus = self.engine.focused_node();
+                self.cpu.draw_with_focus(
                     b,
                     &mut self.engine.text,
                     (w * dpr).round().max(1.) as u32,
                     (h * dpr).round().max(1.) as u32,
                     dpr,
+                    focus,
                 );
-                self.cpu.focus(b, self.engine.focused_node(), dpr);
-                self.cpu
-                    .editing(b, self.engine.focused_node(), &mut self.engine.text, dpr);
                 self.cpu.drag_preview(self.engine.drag_preview(), dpr);
             }
         }

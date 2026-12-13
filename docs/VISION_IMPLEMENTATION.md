@@ -277,4 +277,4 @@ Evidence location and exact reproduction
 Next actionable change or command
 ```
 
-**Next implementation.** Match the visible workspace around the V08 board and profile the browser frame by phase before running the V00 trials. For V01, the form has macOS AppKit and Linux Xvfb replays. Windows nested scrolling and a physical Linux X11 desktop replay remain open. The [roadmap](ROADMAP.md) records the evidence and remaining work for each workload.
+**Next implementation.** Follow up on the [M3 comparison](ROADMAP.md#v08-m3-scene-comparison) by reducing measured frame costs and closing the input timing and visual parity gaps. For V01, the form has macOS AppKit and Linux Xvfb replays. Windows nested scrolling and a physical Linux X11 desktop replay remain open. The [roadmap](ROADMAP.md) records the evidence and remaining work for each workload.

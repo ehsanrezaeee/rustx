@@ -66,10 +66,9 @@ impl Software {
         let Some(root) = &e.boxes else { return Ok(()) };
         self.renderer.sync_images(&e.painter);
         self.renderer.clear_color = e.layout.theme.background;
-        self.renderer.draw(root, &mut e.text, w, h, dpr);
-        self.renderer.focus(root, e.focused_node(), dpr);
+        let focus = e.focused_node();
         self.renderer
-            .editing(root, e.focused_node(), &mut e.text, dpr);
+            .draw_with_focus(root, &mut e.text, w, h, dpr, focus);
         self.renderer.drag_preview(e.drag_preview(), dpr);
         self.surface
             .resize(w.try_into().unwrap(), h.try_into().unwrap())

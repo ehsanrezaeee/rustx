@@ -19,7 +19,7 @@ Use application workflows to decide what to build. For web performance, compare 
 
 ## Follow the V00 workloads
 
-The [roadmap](ROADMAP.md#v00-reference-workloads) maps the reference workloads to the current demos. Run the Engine scene replay with `cargo test -p rustx-lab --lib --locked scene_workspace`. [Retained CPU rendering](ROADMAP.md#v08-retained-cpu-scene-rendering) reduced frame work for the 10,000-shape drag. The [V08 probe](ROADMAP.md#v08-interactive-scene-probe) verifies board parity and records Chromium and Metal presentation endpoints for isolated drag updates. Match the rest of the visible workspace and the input cadence before running comparative trials. The 2,000-shape CPU benchmark remains a rendering-only workload.
+The [roadmap](ROADMAP.md#v00-reference-workloads) maps the reference workloads to the current demos. Run the Engine scene replay with `cargo test -p rustx-lab --lib --locked scene_workspace`. [Retained CPU rendering](ROADMAP.md#v08-retained-cpu-scene-rendering) reduced frame work for the 10,000-shape drag. The [V08 probe](ROADMAP.md#v08-interactive-scene-probe) verifies board parity and records Chromium and Metal presentation endpoints for isolated drag updates. The [M3 trials](ROADMAP.md#v08-m3-scene-comparison) cover the 60 Hz replay at scale 2. Read the timing boundaries and parity gaps before using the numbers. The 2,000-shape CPU benchmark remains a rendering-only workload.
 
 Run the Data workspace replays with `cargo test -p rustx-lab --lib --locked data_workspace`. Run the route from source at `#/data` on web or with `RUSTX_DEMO=data` on native. The replays verify bounded mounting, draft and selection retention across reorder, and save recovery across route changes. Use an isolated browser profile or native storage directory for tests that edit records. V05 filter scheduling remains open. [Data workspace evidence](ROADMAP.md#v05-recoverable-record-edits)
 
@@ -27,7 +27,7 @@ Run the Live telemetry replay with `cargo test -p rustx-lab --lib --locked telem
 
 ## Continue RP-010
 
-Apple M3 Metal presentation, a drawable timeout retry, and CPU recovery after intentional device destruction passed. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D. Direct rectangle fills and pixel-aligned canvas clipping reduced rasterization p95. Preparation now takes longer than rasterization at p95 in both RustX paths on this workload. Profile preparation before choosing the next CPU optimization. Comparable GPU and presentation measurements and Windows and Linux GPU evidence remain open.
+Apple M3 Metal presentation, a drawable timeout retry, and CPU recovery after intentional device destruction passed. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D. Direct rectangle fills and pixel-aligned canvas clipping reduced rasterization p95. Preparation now takes longer than rasterization at p95 in both RustX paths on this workload. Profile preparation before choosing the next CPU optimization. Common input timestamps, complete CPU accounting, and Windows and Linux GPU evidence remain open.
 
 ## Finish RP-009 platform checks
 

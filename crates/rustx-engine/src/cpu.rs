@@ -15,6 +15,7 @@ pub struct CpuRenderer {
     canvas_clips: crate::cache::BudgetCache<CanvasClipKey, Rc<Mask>>,
     canvas_raster: Option<CanvasRaster>,
     retained_canvas_this_frame: bool,
+    focused: Option<u64>,
     pub visited: usize,
     pub culled: usize,
     pub drawing_visible: usize,
@@ -118,6 +119,7 @@ impl CpuRenderer {
             canvas_clips: crate::cache::BudgetCache::new(4, 8 * 1024 * 1024),
             canvas_raster: None,
             retained_canvas_this_frame: false,
+            focused: None,
             visited: 0,
             culled: 0,
             drawing_visible: 0,
@@ -126,61 +128,90 @@ impl CpuRenderer {
             image_epoch: u64::MAX,
         }
     }
-    pub fn focus(&mut self, root: &BoxNode, id: Option<u64>, scale: f32) {
-        fn find(b: &BoxNode, id: u64) -> Option<&BoxNode> {
-            if b.node.id == id {
-                Some(b)
+    // Standalone overlay calls must reconstruct the same clip chain as walk().
+    fn overlay_target<'a>(
+        &self,
+        root: &'a BoxNode,
+        id: u64,
+        scale: f32,
+    ) -> Option<(&'a BoxNode, Option<Mask>)> {
+        if root.node.id == id {
+            return Some((root, None));
+        }
+        let (target, mut clip) = root
+            .children
+            .iter()
+            .find_map(|child| self.overlay_target(child, id, scale))?;
+        if root.node.style.clip {
+            let p = path(root.rect, root.node.style.radius, scale);
+            if let Some(mask) = &mut clip {
+                mask.intersect_path(&p, FillRule::Winding, true, Transform::identity());
             } else {
-                b.children.iter().find_map(|c| find(c, id))
+                let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())?;
+                mask.fill_path(&p, FillRule::Winding, true, Transform::identity());
+                clip = Some(mask);
             }
         }
-        if let Some(b) = id.and_then(|id| find(root, id)) {
-            let p = path(b.rect, b.node.style.radius, scale);
-            let mut paint = Paint::default();
-            paint.set_color(color(0xb5f36b, 1.));
-            self.pixmap.stroke_path(
-                &p,
-                &paint,
-                &Stroke {
-                    width: 2. * scale,
-                    ..Default::default()
-                },
-                Transform::identity(),
-                None,
-            );
+        Some((target, clip))
+    }
+    pub fn focus(&mut self, root: &BoxNode, id: Option<u64>, scale: f32) {
+        if let Some((b, clip)) = id.and_then(|id| self.overlay_target(root, id, scale)) {
+            self.paint_focus(b, scale, clip.as_ref());
         }
     }
+    fn paint_focus(&mut self, b: &BoxNode, scale: f32, mask: Option<&Mask>) {
+        let p = path(b.rect.inset(2.), b.node.style.radius, scale);
+        let mut paint = Paint::default();
+        paint.set_color(color(0x8ef0c5, 1.));
+        self.pixmap.stroke_path(
+            &p,
+            &paint,
+            &Stroke {
+                width: 2. * scale,
+                ..Default::default()
+            },
+            Transform::identity(),
+            mask,
+        );
+    }
     pub fn editing(&mut self, root: &BoxNode, id: Option<u64>, text: &mut TextEngine, scale: f32) {
-        fn find(b: &BoxNode, id: u64) -> Option<&BoxNode> {
-            if b.node.id == id {
-                Some(b)
-            } else {
-                b.children.iter().find_map(|c| find(c, id))
+        if let Some((b, clip)) = id.and_then(|id| self.overlay_target(root, id, scale)) {
+            self.paint_editing(b, text, scale, clip.as_ref());
+        }
+    }
+    fn paint_editing(
+        &mut self,
+        b: &BoxNode,
+        text: &mut TextEngine,
+        scale: f32,
+        ancestor: Option<&Mask>,
+    ) {
+        let decorations = crate::editing::decorations(b, text);
+        if decorations.is_empty() {
+            return;
+        }
+        let mut clip = Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
+        clip.fill_path(
+            &path(b.rect, b.node.style.radius, scale),
+            FillRule::Winding,
+            true,
+            Transform::identity(),
+        );
+        if let Some(parent) = ancestor {
+            for (a, b) in clip.data_mut().iter_mut().zip(parent.data()) {
+                *a = ((*a as u16 * *b as u16) / 255) as u8;
             }
         }
-        if let Some(b) = id.and_then(|id| find(root, id)) {
-            let decorations = crate::editing::decorations(b, text);
-            if decorations.is_empty() {
-                return;
-            }
-            let mut clip = Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
-            clip.fill_path(
-                &path(b.rect, b.node.style.radius, scale),
+        for (rect, ink, alpha) in decorations {
+            let mut paint = Paint::default();
+            paint.set_color(color(ink, alpha));
+            self.pixmap.fill_path(
+                &path(rect, 0., scale),
+                &paint,
                 FillRule::Winding,
-                true,
                 Transform::identity(),
+                Some(&clip),
             );
-            for (rect, ink, alpha) in decorations {
-                let mut paint = Paint::default();
-                paint.set_color(color(ink, alpha));
-                self.pixmap.fill_path(
-                    &path(rect, 0., scale),
-                    &paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    Some(&clip),
-                );
-            }
         }
     }
     pub fn sync_images(&mut self, scene: &crate::scene::SceneEngine) {
@@ -209,6 +240,18 @@ impl CpuRenderer {
         }
     }
     pub fn draw(&mut self, root: &BoxNode, text: &mut TextEngine, w: u32, h: u32, scale: f32) {
+        self.draw_with_focus(root, text, w, h, scale, None)
+    }
+    pub fn draw_with_focus(
+        &mut self,
+        root: &BoxNode,
+        text: &mut TextEngine,
+        w: u32,
+        h: u32,
+        scale: f32,
+        focused: Option<u64>,
+    ) {
+        self.focused = focused;
         if self.pixmap.width() != w || self.pixmap.height() != h {
             self.pixmap = Pixmap::new(w.max(1), h.max(1)).unwrap();
         }
@@ -419,6 +462,10 @@ impl CpuRenderer {
                 Transform::identity(),
                 child_mask,
             );
+        }
+        if self.focused == Some(b.node.id) {
+            self.paint_editing(b, text, scale, mask);
+            self.paint_focus(b, scale, mask);
         }
         if b.node.kind == Kind::Canvas {
             self.paint_canvas(
@@ -857,6 +904,60 @@ mod tests {
     };
     use std::rc::Rc;
 
+    #[test]
+    fn focus_and_selection_respect_ancestor_clips() {
+        use crate::Engine;
+        use rustx_core::{Editor, Length};
+        let mut app = Engine::new(|_| {
+            let e = Editor::new("MMMM");
+            e.select_all();
+            let input = Node::widget(Widget::TextInput)
+                .id("input")
+                .editing(e)
+                .style(
+                    Style::row()
+                        .absolute()
+                        .left(Length::Px(40.))
+                        .top(Length::Px(10.))
+                        .width(65.)
+                        .height(25.),
+                );
+            let clip = Node::new(Kind::Div)
+                .style(Style::column().width(60.).height(35.).clip())
+                .children(vec![input]);
+            Node::new(Kind::Div)
+                .style(Style::column().height(80.))
+                .children(vec![clip])
+        });
+        app.frame(120., 80., 1.);
+        let id = app.runtime.snapshot().find("input").unwrap().id;
+        app.focus_node(id);
+        app.frame(120., 80., 1.);
+        let mut cpu = CpuRenderer::new(120, 80);
+        let root = app.boxes.as_ref().unwrap();
+        cpu.draw(root, &mut app.text, 120, 80, 1.);
+        for editing in [false, true] {
+            let before = cpu.pixmap.clone();
+            if editing {
+                cpu.editing(root, app.focused_node(), &mut app.text, 1.);
+            } else {
+                cpu.focus(root, app.focused_node(), 1.);
+            }
+            assert!(before.data() != cpu.pixmap.data());
+            let outside = before
+                .pixels()
+                .iter()
+                .zip(cpu.pixmap.pixels())
+                .enumerate()
+                .filter(|(i, (a, b))| i % 120 >= 60 && a != b)
+                .count();
+            assert_eq!(outside, 0);
+        }
+        let expected = cpu.pixmap.clone();
+        let focus = app.focused_node();
+        cpu.draw_with_focus(root, &mut app.text, 120, 80, 1., focus);
+        assert!(cpu.pixmap.data() == expected.data());
+    }
     #[test]
     fn pixel_aligned_rectangles_match_antialiased_paths_with_a_mask() {
         let mut mask = Mask::new(48, 32).unwrap();

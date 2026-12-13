@@ -470,13 +470,13 @@ mod tests {
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use super::*;
-    use rustx_web::{gpu::WebGpu, WebApp};
+    use rustx_web::WebApp;
     use std::cell::RefCell;
     use wasm_bindgen::prelude::*;
-    thread_local! {static APP:RefCell<Option<WebApp>>=const{RefCell::new(None)};static GPU:RefCell<Option<WebGpu>>=const{RefCell::new(None)};}
+    thread_local! {static APP:RefCell<Option<WebApp>>=const{RefCell::new(None)};}
     #[wasm_bindgen]
     pub fn dispose_app() {
-        GPU.with(|g| drop(g.borrow_mut().take()));
+        reset_renderer();
         let app = APP.with(|a| a.borrow_mut().take());
         drop(app);
     }
@@ -488,63 +488,14 @@ mod browser {
         let tasks = TaskQueue::default();
         let (e, h) = engine_with_environment(capabilities, services.clone(), tasks.clone())
             .map_err(|e| JsValue::from_str(&format!("Host handshake failed: {e:?}")))?;
-        GPU.with(|g| g.replace(None));
+        reset_renderer();
         let mut app = WebApp::new(e, h);
         app.services = services;
         app.tasks = tasks;
         APP.with(|a| a.replace(Some(app)));
         Ok(())
     }
-    #[wasm_bindgen]
-    pub async fn init_gpu(canvas: rustx_web::HtmlCanvasElement) -> Result<(), JsValue> {
-        let gpu = WebGpu::new(canvas)
-            .await
-            .map_err(|e| JsValue::from_str(&e))?;
-        GPU.with(|g| g.replace(Some(gpu)));
-        Ok(())
-    }
-    #[wasm_bindgen]
-    pub fn frame(w: f32, h: f32, dpr: f32) -> Result<bool, JsValue> {
-        APP.with(|a| {
-            let mut a = a.borrow_mut();
-            let a = a.as_mut().unwrap();
-            GPU.with(|g| {
-                let mut g = g.borrow_mut();
-                if let Some(g) = g.as_mut() {
-                    let dirty = a.engine.frame(w, h, dpr as f64);
-                    if dirty {
-                        g.draw(
-                            &a.engine,
-                            (w * dpr).round().max(1.) as u32,
-                            (h * dpr).round().max(1.) as u32,
-                        )
-                        .map_err(|e| JsValue::from_str(&e))?;
-                    }
-                    Ok(dirty)
-                } else {
-                    Ok(a.frame(w, h, dpr))
-                }
-            })
-        })
-    }
-    #[wasm_bindgen]
-    pub fn drop_gpu() {
-        GPU.with(|g| g.replace(None));
-        APP.with(|a| a.borrow_mut().as_mut().unwrap().engine.invalidate());
-    }
-    #[wasm_bindgen]
-    pub fn invalidate() {
-        APP.with(|a| a.borrow_mut().as_mut().unwrap().engine.invalidate());
-    }
-    #[wasm_bindgen]
-    pub fn destroy_gpu() {
-        GPU.with(|g| {
-            if let Some(g) = g.borrow().as_ref() {
-                g.destroy();
-            }
-        });
-        APP.with(|a| a.borrow_mut().as_mut().unwrap().engine.invalidate());
-    }
+    rustx_web::export_renderer!();
     #[wasm_bindgen]
     pub fn set_theme(light: bool) {
         APP.with(|a| {
