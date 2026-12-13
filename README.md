@@ -9,18 +9,18 @@ The source-built demo includes mount-once components, reactive state, typed layo
 | Target | Verified so far |
 | --- | --- |
 | Browser Wasm | Edge on Windows passed CPU canvas rendering, keyboard and text editing checks, live reload, and offline reload. Headless Chrome and Playwright WebKit on macOS passed CPU form keyboard checks. Safari, Firefox, and physical mobile interaction remain open. |
-| Windows native | The source-built release demo passed a CPU smoke run. Tab and Shift+Tab, off-screen focus reveal, and nested dialog restoration passed with UI Automation readback. |
+| Windows native | The source-built Applications and Engine demos passed CPU and Direct3D 12 smoke runs. The Applications demo passed nested focus reveal, wheel chaining, dialog restoration, and form feedback checks through UI Automation. |
 | macOS native | The source-built demo passed CPU startup on the macOS 15 Intel CI runner and on macOS 27.0.1 with Apple Silicon. An AppKit form replay on Apple Silicon passed keyboard traversal, nested focus reveal, and stacked dialog restoration with native accessibility readback. |
 | Linux native | Debian 12 amd64 passed X11 CPU startup, keyboard form, nested-scroll focus, and dialog restoration replays under Xvfb. Physical desktop and Wayland checks remain open. |
 
-The active work is **RP-010 native rendering**, starting with Metal presentation and controlled renderer recovery on Apple Silicon. The [roadmap](docs/ROADMAP.md) tracks those results and the remaining native input and accessibility checks. The [feature guide](docs/FEATURES.md) lists what you can try today.
+The active work is **RP-010 native rendering**, with Metal presentation on Apple Silicon, Direct3D 12 startup on Windows, and controlled renderer recovery on both. The [roadmap](docs/ROADMAP.md) tracks those results and the remaining native input and accessibility checks. The [feature guide](docs/FEATURES.md) lists what you can try today.
 
 ## Where RustX is headed
 
 - **Web.** Match or beat optimized vanilla JavaScript drawing the same interface to canvas. Compare rendering time and responsiveness with equivalent output and interactions.
 - **Native.** Build pure-Rust apps for Windows, macOS, and Linux that run substantially faster and respond more smoothly than equivalent browser apps on the same hardware. Use Rust for native rendering, networking, background work, and optional application HTTP servers.
 
-These are performance targets awaiting comparative measurements. The next native platform steps are Windows nested scrolling and a physical Linux desktop replay. CI checks native CPU startup on Windows, macOS, and Linux X11. The benchmark plan starts with a scene editor, a large data workspace, and a live telemetry dashboard. [Vision and implementation stages](docs/VISION_IMPLEMENTATION.md)
+These are performance targets awaiting comparative measurements. Remaining native platform checks include a physical Linux desktop replay and live IME and Narrator checks on Windows. CI checks native CPU startup on Windows, macOS, and Linux X11. The benchmark plan starts with a scene editor, a large data workspace, and a live telemetry dashboard. [Vision and implementation stages](docs/VISION_IMPLEMENTATION.md)
 
 ## Try the demo
 

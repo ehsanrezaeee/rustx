@@ -576,8 +576,6 @@ fn workspace_shortcuts(cx: &Scope) -> View {
     tools.push(
         Node::widget(Widget::Column)
             .id("workspace-list")
-            .label("Workspaces")
-            .role("region")
             .style(
                 Style::column()
                     .gap(0.)
@@ -585,11 +583,12 @@ fn workspace_shortcuts(cx: &Scope) -> View {
                     .background(0x1b3041)
                     .border(1., 0x45566c),
             )
-            .children(vec![scroll_view(
+            .children(vec![scroll_view_with_label(
                 inner,
                 Node::widget(Widget::Column)
                     .style(Style::column().gap(0.))
                     .children(workspaces),
+                "Workspaces",
             )]),
     );
     tools.extend(
@@ -606,8 +605,6 @@ fn workspace_shortcuts(cx: &Scope) -> View {
         ),
         Node::widget(Widget::Column)
             .id("workspace-shortcuts")
-            .label("Workspace shortcuts")
-            .role("region")
             .style(
                 Style::column()
                     .gap(0.)
@@ -615,11 +612,12 @@ fn workspace_shortcuts(cx: &Scope) -> View {
                     .background(0x0b121d)
                     .border(1., 0x45566c),
             )
-            .children(vec![scroll_view(
+            .children(vec![scroll_view_with_label(
                 outer,
                 Node::widget(Widget::Column)
                     .style(Style::column().gap(0.))
                     .children(tools),
+                "Workspace shortcuts",
             )]),
         dynamic(move || {
             Node::text(selected.get())
