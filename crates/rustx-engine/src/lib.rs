@@ -144,6 +144,7 @@ pub struct Engine {
     font_epoch: u64,
     resource_epoch: u64,
     model_epoch: u64,
+    view_epoch: u64,
     modal: Option<NodeId>,
     modal_openers: Vec<(NodeId, Option<NodeId>)>,
     text_drag: Option<(u64, NodeId, usize)>,
@@ -191,6 +192,7 @@ impl Engine {
             font_epoch: 0,
             resource_epoch: 0,
             model_epoch: 0,
+            view_epoch: 0,
             modal: None,
             modal_openers: Vec::new(),
             text_drag: None,
@@ -372,7 +374,7 @@ impl Engine {
                 }
             }
             if let Some(node) =
-                find(&self.runtime.snapshot(), id).filter(|s| s.role == Some("link"))
+                find(&self.runtime.shared_snapshot(), id).filter(|s| s.role == Some("link"))
             {
                 if let (Some(url), Some(scope)) =
                     (node.control.href.clone(), self.runtime.scope_for_node(id))
@@ -415,7 +417,7 @@ impl Engine {
                 id
             };
             let mut nodes = vec![];
-            path(&self.runtime.snapshot(), target, &mut nodes);
+            path(&self.runtime.shared_snapshot(), target, &mut nodes);
             nodes.truncate(128);
             self.diagnostics.event(kind, target, nodes, &result);
         }
@@ -423,7 +425,7 @@ impl Engine {
         result
     }
     pub fn focus_node(&mut self, id: NodeId) {
-        let snapshot = self.runtime.snapshot();
+        let snapshot = self.runtime.shared_snapshot();
         if !find_visible(&snapshot, id).is_some_and(Snapshot::focusable) {
             return;
         }
@@ -538,45 +540,8 @@ impl Engine {
         self.prepare_frame(width, height, scale, false)
     }
 
-    fn prepare_frame(&mut self, width: f32, height: f32, scale: f64, gpu: bool) -> bool {
-        let started = if self.diagnostics.enabled {
-            diagnostics::now()
-        } else {
-            0.
-        };
-        if !width.is_finite()
-            || !height.is_finite()
-            || !scale.is_finite()
-            || width <= 0.
-            || height <= 0.
-            || scale <= 0.
-            || width as f64 * scale > 8192.
-            || height as f64 * scale > 8192.
-            || width as f64 * height as f64 * scale * scale > 16_777_216.
-        {
-            return false;
-        }
-        if let Ok(theme) = self.theme.peek() {
-            if theme != self.layout.theme {
-                self.layout.theme = theme;
-                self.boxes = None;
-            }
-        }
-        let resources_changed = self.resource_epoch != self.painter.epoch;
-        self.resource_epoch = self.painter.epoch;
-        let font_changed = self.font_epoch != self.text.epoch;
-        self.font_epoch = self.text.epoch;
-        self.layout.font_epoch = self.text.epoch;
-        let commit = self.runtime.flush();
-        let model_changed = self.model_epoch != self.runtime.model_epoch();
-        self.model_epoch = self.runtime.model_epoch();
-        let snapshot = self.runtime.snapshot();
-        let committed = if self.diagnostics.enabled {
-            diagnostics::now()
-        } else {
-            0.
-        };
-        let accepts_focus = |id| find_visible(&snapshot, id).is_some_and(Snapshot::focusable);
+    fn validate_interaction(&mut self, snapshot: &Snapshot) {
+        let accepts_focus = |id| find_visible(snapshot, id).is_some_and(Snapshot::focusable);
         if self.focus.is_some_and(|id| !accepts_focus(id)) {
             self.focus = None;
         }
@@ -608,9 +573,9 @@ impl Engine {
             }
         }
         let mut modals = Vec::new();
-        visible_modals(&snapshot, &mut modals);
+        visible_modals(snapshot, &mut modals);
         if let Some(drag) = &self.drag {
-            let root = modals.last().copied().unwrap_or(&snapshot);
+            let root = modals.last().copied().unwrap_or(snapshot);
             if !find_visible(root, drag.source)
                 .is_some_and(|node| node.draggable && !node.control.disabled)
                 || !find_visible(root, drag.receiver).is_some_and(|node| !node.control.disabled)
@@ -653,11 +618,78 @@ impl Engine {
             }
             self.dirty = true;
         }
+    }
+
+    fn prepare_frame(&mut self, width: f32, height: f32, scale: f64, gpu: bool) -> bool {
+        let started = if self.diagnostics.enabled {
+            diagnostics::now()
+        } else {
+            0.
+        };
+        if !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width <= 0.
+            || height <= 0.
+            || scale <= 0.
+            || width as f64 * scale > 8192.
+            || height as f64 * scale > 8192.
+            || width as f64 * height as f64 * scale * scale > 16_777_216.
+        {
+            return false;
+        }
+        if let Ok(theme) = self.theme.peek() {
+            if theme != self.layout.theme {
+                self.layout.theme = theme;
+                self.boxes = None;
+            }
+        }
+        let resources_changed = self.resource_epoch != self.painter.epoch;
+        self.resource_epoch = self.painter.epoch;
+        let font_changed = self.font_epoch != self.text.epoch;
+        self.font_epoch = self.text.epoch;
+        self.layout.font_epoch = self.text.epoch;
+        let missed_commit = self.view_epoch != self.runtime.view_epoch();
+        let (commit, updates) = self.runtime.flush_with_updates();
+        self.view_epoch = self.runtime.view_epoch();
+        let model_changed = self.model_epoch != self.runtime.model_epoch();
+        self.model_epoch = self.runtime.model_epoch();
+        let updates = updates.filter(|_| {
+            self.size == (width, height)
+                && self.boxes.is_some()
+                && !model_changed
+                && !font_changed
+                && !missed_commit
+        });
         let mut layout_changed = self.size != (width, height)
             || self.boxes.is_none()
+            || missed_commit
             || commit.components_rendered > 0
             || model_changed
             || font_changed;
+        let mut snapshot = (layout_changed && updates.is_none()).then(|| self.runtime.snapshot());
+        let committed = if self.diagnostics.enabled {
+            diagnostics::now()
+        } else {
+            0.
+        };
+        self.layout.diagnostics = self.diagnostics.enabled;
+        // Content-only commits preserve ancestry, focusability and modal state.
+        let incremental = updates.is_some_and(|updates| {
+            self.layout.update_content(
+                self.boxes.as_mut().unwrap(),
+                &updates,
+                &self.runtime,
+                self.size,
+                &mut self.text,
+            )
+        });
+        if !layout_changed {
+            self.validate_interaction(&self.runtime.shared_snapshot());
+        } else if !incremental {
+            let tree = snapshot.get_or_insert_with(|| self.runtime.snapshot());
+            self.validate_interaction(tree);
+        }
         let mut reasons = Vec::new();
         if self.diagnostics.enabled {
             if self.size != (width, height) {
@@ -675,19 +707,21 @@ impl Engine {
             if resources_changed {
                 reasons.push("assets");
             }
-            if commit.components_rendered > 0 {
-                reasons.push("components");
+            if commit.components_rendered > 0 || missed_commit {
+                reasons.push(if incremental { "content" } else { "components" });
             }
             if self.dirty {
                 reasons.push("paint");
             }
         }
-        if layout_changed {
-            self.layout.diagnostics = self.diagnostics.enabled;
-            self.boxes = Some(
-                self.layout
-                    .compute_owned(snapshot, width, height, &mut self.text),
-            );
+        if layout_changed && !incremental {
+            self.boxes =
+                Some(
+                    self.layout
+                        .compute_owned(snapshot.unwrap(), width, height, &mut self.text),
+                );
+        }
+        if layout_changed && (!incremental || self.layout.changed != 0) {
             self.applied_scroll = 0.;
         }
         let reveal_focus = std::mem::take(&mut self.focus_changed);
@@ -704,6 +738,7 @@ impl Engine {
                     continue;
                 }
                 self.runtime.flush();
+                self.view_epoch = self.runtime.view_epoch();
                 self.model_epoch = self.runtime.model_epoch();
                 self.boxes = Some(self.layout.compute_owned(
                     self.runtime.snapshot(),
@@ -864,7 +899,11 @@ impl Engine {
                 laid_out - committed,
                 diagnostics::now() - laid_out,
                 reasons,
-                self.layout.changed,
+                if layout_changed {
+                    self.layout.changed
+                } else {
+                    0
+                },
                 if layout_changed {
                     self.layout.measurements.clone()
                 } else {
@@ -1037,7 +1076,7 @@ impl Engine {
         true
     }
     pub fn tab(&mut self, back: bool) {
-        let snapshot = self.runtime.snapshot();
+        let snapshot = self.runtime.shared_snapshot();
         fn collect(s: &rustx_core::Snapshot, out: &mut Vec<NodeId>) {
             if s.control.hidden {
                 return;
@@ -1156,7 +1195,7 @@ impl Engine {
             self.tab(shift);
             return true;
         }
-        let snapshot = self.runtime.snapshot();
+        let snapshot = self.runtime.shared_snapshot();
         fn path<'a>(
             s: &'a rustx_core::Snapshot,
             id: NodeId,
@@ -1460,8 +1499,8 @@ impl Engine {
 
 impl Engine {
     fn host_root(&self) -> NodeId {
-        let snapshot = self.runtime.snapshot();
-        let mut root = &snapshot;
+        let snapshot = self.runtime.shared_snapshot();
+        let mut root = snapshot.as_ref();
         while root.kind == rustx_core::Kind::Fragment && !root.children.is_empty() {
             root = &root.children[0];
         }
@@ -1490,6 +1529,158 @@ mod focus_tests {
 
     fn button(id: &str) -> Node {
         Node::widget(Widget::Button).id(id).value(id)
+    }
+
+    #[test]
+    fn indexed_updates_follow_fragments_sorted_siblings_and_detached_overlays() {
+        let out = Rc::new(RefCell::new(None));
+        let saved = out.clone();
+        let mut engine = Engine::new(move |cx| {
+            let label = cx.signal("start");
+            *saved.borrow_mut() = Some(label.clone());
+            let inline = label.clone();
+            let overlay = label.clone();
+            Node::widget(Widget::Column).children(vec![
+                Node::fragment(vec![rustx_core::dynamic(move || {
+                    Node::text(label.get())
+                        .id("sorted")
+                        .style(Style::column().z_index(2))
+                })]),
+                Node::text("prefix ")
+                    .id("inline")
+                    .children(vec![rustx_core::dynamic(move || inline.get())]),
+                Node::widget(Widget::Column)
+                    .overlay(true)
+                    .children(vec![rustx_core::dynamic(move || {
+                        Node::text(overlay.get()).id("overlay")
+                    })]),
+            ])
+        });
+        engine.cpu_frame(400., 240., 1.);
+        engine.diagnostics.enable(true);
+        out.take().unwrap().set("changed").unwrap();
+        assert!(engine.cpu_frame(400., 240., 1.));
+        assert!(engine.diagnostics.json().contains("\"content\""));
+        let boxes = engine.boxes.as_ref().unwrap();
+        for (id, value) in [
+            ("sorted", "changed"),
+            ("inline", "prefix changed"),
+            ("overlay", "changed"),
+        ] {
+            assert_eq!(boxes.find(id).unwrap().node.text_content(), value);
+            assert_eq!(boxes.node.find(id).unwrap().text_content(), value);
+            assert_eq!(
+                engine
+                    .runtime
+                    .shared_snapshot()
+                    .find(id)
+                    .unwrap()
+                    .text_content(),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn camera_updates_preserve_scroll_and_fall_back_for_other_changes() {
+        use rustx_core::{drawing::Camera, dynamic, Editor, Kind};
+        let saved = Rc::new(RefCell::new(None));
+        let out = saved.clone();
+        let editor = Editor::new("before");
+        let field = editor.clone();
+        let mut engine = Engine::new(move |cx| {
+            let x = cx.signal(0.);
+            let disabled = cx.signal(false);
+            *out.borrow_mut() = Some((x.clone(), disabled.clone()));
+            Node::widget(Widget::Column).children(vec![
+                Node::widget(Widget::Column).children(vec![Node::widget(Widget::TextInput)
+                    .id("field")
+                    .editing(field.clone())]),
+                dynamic(move || {
+                    Node::new(Kind::Canvas)
+                        .id("board")
+                        .style(Style::column().height(480.))
+                        .camera(Camera {
+                            x: x.get(),
+                            ..Camera::default()
+                        })
+                        .disabled(disabled.get())
+                }),
+            ])
+        });
+        let (x, disabled) = saved.take().unwrap();
+        engine.cpu_frame(400., 200., 1.);
+        engine.scroll(60.);
+        engine.cpu_frame(400., 200., 1.);
+        let board = |e: &Engine| e.boxes.as_ref().unwrap().find("board").unwrap().rect;
+        let before = board(&engine);
+        assert!(engine.applied_scroll > 0.);
+        x.set(10.).unwrap();
+        assert!(engine.cpu_frame(400., 200., 1.));
+        assert_eq!(engine.layout.changed, 0);
+        assert_eq!(board(&engine), before);
+        let boxes = engine.boxes.as_ref().unwrap();
+        assert_eq!(boxes.node.find("board").unwrap().camera.x, 10.);
+        assert_eq!(boxes.find("board").unwrap().node.camera.x, 10.);
+
+        editor.set_value("after").unwrap();
+        x.set(20.).unwrap();
+        engine.cpu_frame(400., 200., 1.);
+        assert_eq!(
+            engine
+                .boxes
+                .as_ref()
+                .unwrap()
+                .find("field")
+                .unwrap()
+                .node
+                .text,
+            "after"
+        );
+        x.set(30.).unwrap();
+        engine.cpu_frame(500., 200., 1.);
+        assert!(board(&engine).width() > before.width());
+        let id = engine.runtime.snapshot().find("board").unwrap().id;
+        engine.focus_node(id);
+        assert_eq!(engine.focused_node(), Some(id));
+        disabled.set(true).unwrap();
+        engine.cpu_frame(500., 200., 1.);
+        assert_eq!(engine.focused_node(), None);
+        disabled.set(false).unwrap();
+        engine.runtime.flush();
+        x.set(40.).unwrap();
+        engine.cpu_frame(500., 200., 1.);
+        assert!(
+            !engine
+                .boxes
+                .as_ref()
+                .unwrap()
+                .find("board")
+                .unwrap()
+                .node
+                .control
+                .disabled
+        );
+    }
+
+    #[test]
+    fn selectable_text_collapsed_by_snapshot_still_updates() {
+        let saved = Rc::new(RefCell::new(None));
+        let out = saved.clone();
+        let mut engine = Engine::new(move |cx| {
+            let label = cx.signal("old");
+            *out.borrow_mut() = Some(label.clone());
+            Node::text("")
+                .id("label")
+                .selectable(true)
+                .children(vec![rustx_core::dynamic(move || label.get())])
+        });
+        engine.frame(320., 120., 1.);
+        saved.take().unwrap().set("new").unwrap();
+        engine.frame(320., 120., 1.);
+        let label = &engine.boxes.as_ref().unwrap().find("label").unwrap().node;
+        assert_eq!(label.text, "new");
+        assert_eq!(label.editing.as_ref().unwrap().text, "new");
     }
 
     #[test]

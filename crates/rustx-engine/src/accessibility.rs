@@ -441,7 +441,7 @@ pub fn dispatch_action(engine: &mut Engine, request: ActionRequest) -> bool {
     if request.target_tree != TreeId::ROOT {
         return false;
     }
-    let snapshot = engine.runtime.snapshot();
+    let snapshot = engine.runtime.shared_snapshot();
     fn find(n: &rustx_core::Snapshot, id: u64) -> Option<&rustx_core::Snapshot> {
         if n.control.hidden || n.control.disabled {
             return None;

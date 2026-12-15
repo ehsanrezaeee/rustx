@@ -45,7 +45,7 @@ pub enum MoveDirection {
 
 /// Safe to include in semantic diagnostics. Password text and byte positions are
 /// projected onto bullet graphemes; actual values require an explicit `value()`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EditingState {
     pub scroll_y: f32,
     pub text: String,
@@ -83,6 +83,41 @@ struct Model {
 /// Shared editing identity survives reactive updates and keyed reordering.
 #[derive(Clone)]
 pub struct Editor(Rc<RefCell<Model>>);
+
+/// Flags and viewport changes need not advance the text/selection revision.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct EditorStamp {
+    revision: u64,
+    scroll_y: f32,
+    password: bool,
+    read_only: bool,
+    composing: bool,
+}
+
+impl Editor {
+    pub(crate) fn stamp(&self) -> EditorStamp {
+        let m = self.0.borrow();
+        EditorStamp {
+            revision: m.revision,
+            scroll_y: m.scroll_y,
+            password: m.password,
+            read_only: m.read_only,
+            composing: m.composition.is_some(),
+        }
+    }
+
+    /// Valid for the same editor identity while its mount is retained.
+    pub fn matches_snapshot(&self, state: &EditingState) -> bool {
+        self.stamp()
+            == EditorStamp {
+                revision: state.revision,
+                scroll_y: state.scroll_y,
+                password: state.password,
+                read_only: state.read_only,
+                composing: state.composing,
+            }
+    }
+}
 impl fmt::Debug for Editor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.snapshot().fmt(f)

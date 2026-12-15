@@ -34,6 +34,11 @@ pub struct TestApp {
 }
 
 impl TestApp {
+    /// Continue a replay with direct access to individual input and frame calls.
+    pub fn into_engine(self) -> Engine {
+        self.engine
+    }
+
     /// Mount the root once and lay out its first frame at scale 1.
     #[track_caller]
     pub fn new(viewport: (f32, f32), root: impl Fn(Scope) -> View + 'static) -> Self {

@@ -75,10 +75,9 @@ mod tests {
     use super::*;
     use rustx_engine::testing::{Modifiers, TestApp};
 
-    #[test]
-    fn scene_workspace_replays_lookup_drag_edit_and_palette() {
-        use rustx_engine::vello::kurbo::Vec2;
+    use rustx_engine::vello::kurbo::{Point, Vec2};
 
+    fn scene_drag_fixture() -> (TestApp, [Point; 5], u64) {
         let mut app = TestApp::from_engine((960., 760.), engine().0);
         assert!(app.focus("nav-engine"));
         assert!(app.press_key("Enter"));
@@ -108,17 +107,141 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(drawing(&app).len(), 10_000);
-        let neighbor = drawing(&app).shape(12).transform;
         assert!(app.focus("board-edit"));
         app.click_at(app.visible_bounds("board-edit").unwrap().center());
         assert!(app.focus("drawing-board"));
-        let canvas = app.focused().unwrap();
         let board = app.bounds("drawing-board").unwrap();
         let start = board.origin() + Vec2::new(32., 32.);
         let path = [0., 1., 2., 3., 4.].map(|step| start + Vec2::new(6. * step, 4. * step));
         assert!(path
             .iter()
             .all(|&point| app.visible_bounds("drawing-board").unwrap().contains(point)));
+        (app, path, input)
+    }
+
+    #[test]
+    fn scene_workspace_content_updates_match_full_layout() {
+        use rustx_engine::layout::BoxNode;
+        fn compare(a: &BoxNode, b: &BoxNode) {
+            assert_eq!(a.node.id, b.node.id);
+            assert_eq!(a.rect, b.rect);
+            assert_eq!(a.node.text_content(), b.node.text_content());
+            assert_eq!(a.node.camera, b.node.camera);
+            if let Some(scene) = &a.node.drawing {
+                assert_eq!(
+                    scene.shape(11).transform,
+                    b.node.drawing.as_ref().unwrap().shape(11).transform
+                );
+            }
+            assert_eq!(a.children.len(), b.children.len());
+            for (a, b) in a.children.iter().zip(&b.children) {
+                compare(a, b);
+            }
+        }
+        let (app, path, _) = scene_drag_fixture();
+        let mut retained = app.into_engine();
+        let mut full = scene_drag_fixture().0.into_engine();
+        for engine in [&mut retained, &mut full] {
+            engine.pointer_down(path[0]);
+            engine.frame(960., 760., 1.);
+        }
+        retained.diagnostics.enable(true);
+        for point in &path[1..] {
+            retained.pointer_move(*point);
+            full.pointer_move(*point);
+            full.boxes = None;
+            assert!(full.frame(960., 760., 1.));
+            assert!(retained.frame(960., 760., 1.));
+            compare(
+                retained.boxes.as_ref().unwrap(),
+                full.boxes.as_ref().unwrap(),
+            );
+            assert_eq!(retained.focused_node(), full.focused_node());
+            let trace: serde_json::Value =
+                serde_json::from_str(&retained.diagnostics.json()).unwrap();
+            let frame = trace["frames"].as_array().unwrap().last().unwrap();
+            assert!(
+                frame["invalidation"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "content"),
+                "{frame}"
+            );
+            assert_eq!(frame["layout_changed"], 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing probe, excludes GPU execution and presentation"]
+    fn scene_workspace_drag_cost() {
+        drag_cost(|_| {});
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "release timing probe including AccessKit projection, excludes platform delivery"]
+    fn scene_workspace_projection_cost() {
+        drag_cost(|engine| {
+            std::hint::black_box(rustx_engine::accessibility::project(engine, 1.));
+        });
+    }
+
+    fn drag_cost(project: impl Fn(&rustx_engine::Engine)) {
+        let mut first = Vec::new();
+        let mut later = Vec::new();
+        for trial in 0..=50 {
+            let (app, path, _) = scene_drag_fixture();
+            let mut engine = app.into_engine();
+            engine.pointer_down(path[0]);
+            engine.frame(960., 760., 1.);
+            project(&engine);
+            for (step, point) in path[1..].iter().enumerate() {
+                let start = std::time::Instant::now();
+                engine.pointer_move(*point);
+                assert!(engine.frame(960., 760., 1.));
+                project(&engine);
+                let elapsed = start.elapsed();
+                if trial != 0 {
+                    if step == 0 {
+                        first.push(elapsed)
+                    } else {
+                        later.push(elapsed)
+                    }
+                }
+            }
+            engine.pointer_up(path[4]);
+            let boxes = engine.boxes.as_ref().unwrap();
+            assert_eq!(
+                boxes.find("board-picked").unwrap().node.text_content(),
+                "Selected object: 12 · x 684, y 16"
+            );
+        }
+        for (name, mut samples) in [("first", first), ("later", later)] {
+            samples.sort_unstable();
+            eprintln!(
+                "{name} n={} median={:?} p95={:?}",
+                samples.len(),
+                samples[samples.len() / 2],
+                samples[(samples.len() * 95).div_ceil(100) - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn scene_workspace_replays_lookup_drag_edit_and_palette() {
+        let (mut app, path, input) = scene_drag_fixture();
+        let selection = |app: &TestApp| app.snapshot().find("board-picked").unwrap().text_content();
+        let drawing = |app: &TestApp| {
+            app.snapshot()
+                .find("drawing-board")
+                .unwrap()
+                .drawing
+                .clone()
+                .unwrap()
+        };
+        let neighbor = drawing(&app).shape(12).transform;
+        let canvas = app.focused().unwrap();
         app.drag_along(&path);
         assert_eq!(selection(&app), "Selected object: 12 · x 684, y 16");
         assert_eq!(app.focused(), Some(canvas));

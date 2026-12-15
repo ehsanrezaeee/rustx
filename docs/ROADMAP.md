@@ -30,7 +30,7 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 
 ## Next milestone · Reduce interactive frame cost
 
-The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. Profile the first drag update separately from subsequent moves and measure sustained update capacity at the same refresh rate. For the [M3 comparison](#v08-m3-scene-comparison), reduce inspection and semantic data rebuilt and sent to the browser on each update. Preserve editing, focus and accessibility behavior. The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
+The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. [Incremental content updates](#incremental-content-updates) reduced windowless drag preparation time. Next repeat the desktop comparison, separate first and subsequent moves through presentation, and measure sustained update capacity at the same refresh rate. For the [M3 comparison](#v08-m3-scene-comparison), reduce inspection and semantic data rebuilt and sent to the browser on each update. Preserve editing, focus and accessibility behavior. The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
 
 ## V00 reference workloads
 
@@ -158,6 +158,38 @@ The final comparison rotated the original release, the rewrite, Chrome and a sep
 Native grid p95 was 42% of JavaScript p95. Four of five paired rounds met the half-time target. The drag replay used the same 100 fresh mounts per build and 400 moves as above. The initial board and four moves produced identical framebuffer hashes across native builds during each warm-up. In the separate scale 1 probe, drag input through Vello scene preparation fell from 2.250 to 1.345 ms p95. This excludes GPU submission and presentation.
 
 The Windows Engine release completed two CPU and two GPU smoke frames. Workspace tests passed 68 unit checks and one documentation check with the loopback test ignored. Full Engine JavaScript comparisons, sustained presentation and input latency on Windows remain open.
+
+### Incremental content updates
+
+On 2026-12-15 the Engine replay compared `8f81f80` plus the timing probe against the same probe with incremental content updates. Windows build 28000, Core i5-12400, Rust 1.90.0 release, 960 × 760 at scale 1. Each of four runs per build warmed up once and then mounted 50 fresh 10,000-shape scenes. All baseline runs preceded the changed runs. Each sample starts before Rust pointer dispatch and ends after Vello scene preparation. The probe checks the final object 12 coordinates after each four-move drag.
+
+| Move | Samples per run | Baseline p95 range | Incremental p95 range | Median of run p95s |
+| --- | ---: | ---: | ---: | ---: |
+| First | 50 | 1.004–1.219 ms | 0.458–0.552 ms | 1.123 → 0.505 ms |
+| Subsequent | 150 | 0.807–1.021 ms | 0.402–0.418 ms | 0.967 → 0.412 ms |
+
+Run `cargo test --release -p rustx-lab --lib --locked scene_workspace_drag_cost -- --ignored --nocapture`. This windowless probe excludes host dispatch, accessibility projection, GPU submission and execution, and presentation. It cannot establish a JavaScript comparison or a desktop latency improvement.
+
+The paired layout replay checked all four moves against a full rebuild. Bounds, text, camera, selected shape transform and focus matched. Each move changed one text context. Canvas-only changes reuse geometry. The engine still visits retained snapshots and builds the scene. Structural, style, editing and viewport changes can require a full layout. Browser and native host performance remain to be measured with this revision.
+
+The source-built Windows debug Engine demo reported two GPU frames and exited successfully with `RUSTX_SMOKE_FRAMES=2`. This checks startup only. The lab passed `cargo check` for `wasm32-unknown-unknown`. Browser execution was not tested in this run.
+
+### Retained snapshots and indexed updates
+
+The next 2026-12-15 comparison used the same Windows i5-12400 host and release configuration as the incremental content probe. Its baseline already included incremental content updates. Six rounds alternated which build ran first. Each probe warmed up once per run and measured 50 first and 150 later moves. The second probe also constructs and drops a complete AccessKit tree update after each scene, including the untimed pointer-down frame.
+
+| Timed work | Move | Baseline p95 range | Indexed p95 range | Median of run p95s |
+| --- | --- | ---: | ---: | ---: |
+| Pointer dispatch through scene preparation | First | 0.471–0.595 ms | 0.429–0.837 ms | 0.556 → 0.476 ms |
+| Same | Later | 0.406–0.546 ms | 0.343–0.647 ms | 0.471 → 0.408 ms |
+| Including AccessKit projection | First | 1.105–1.461 ms | 0.542–0.905 ms | 1.271 → 0.765 ms |
+| Including AccessKit projection | Later | 0.947–1.242 ms | 0.603–0.812 ms | 1.156 → 0.651 ms |
+
+With projection included, every indexed run had lower p95 than every baseline run. The scene-only ranges overlap and the indexed build had the slowest single run. Reproduce both probes with `cargo test --release -p rustx-lab --lib --locked scene_workspace -- --ignored --nocapture --test-threads=1`. The timing excludes platform accessibility delivery, GPU submission, presentation and physical input. The builds ran without a window. A separate Windows debug startup completed two GPU frames. Neither comparison establishes a lead over JavaScript.
+
+Read-only consumers share a committed snapshot. When no reader holds it, content commits can patch the same allocation. Older readers retain their original view. Layout indexes its own paths after flattening and overlay placement. Tests cover editor changes and removal, inline labels, z-order, detached overlays, and all four drag positions against full layout. The indexes and cached snapshot consume additional memory. Measure memory, startup, structural changes and sustained desktop latency separately. Semantic projection still builds the full output tree.
+
+The workspace passed 76 tests with three ignored, including the two timing probes run separately above. Rust and contributor formatting checks passed. The release web build `b10236b852fd9cdd21d0c97b703389d125d5e2323f2d1b1e2f8cb2d9d5ab6695` served its manifest and both Wasm URLs over loopback with the expected byte counts. No browser was connected for the interactive replay. Verify focus order and editing in a browser before making browser behavior or speed claims.
 
 ### V08 Windows scene comparison
 

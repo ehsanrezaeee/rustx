@@ -118,7 +118,7 @@ impl WebApp {
             }
         }
         let mut order = std::collections::HashMap::new();
-        logical(&self.engine.runtime.snapshot(), &mut order);
+        logical(&self.engine.runtime.shared_snapshot(), &mut order);
         nodes.sort_by_key(|node| {
             order
                 .get(&node["node"].as_u64().unwrap())

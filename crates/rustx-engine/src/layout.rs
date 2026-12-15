@@ -1,6 +1,6 @@
 //! Taffy nodes retain runtime identity; only changed styles/content/children invalidate layout.
 use crate::text::TextEngine;
-use rustx_core::{Direction, Display, Kind, NodeId, Snapshot, Theme};
+use rustx_core::{Direction, Display, Kind, LeafUpdate, NodeId, Runtime, Snapshot, Theme};
 use std::collections::{HashMap, HashSet};
 use taffy::prelude::*;
 use vello::kurbo::{Rect, Vec2};
@@ -116,10 +116,13 @@ struct TextContext {
 struct Entry {
     id: taffy::NodeId,
     context: Option<TextContext>,
+    paint_slot: usize,
 }
 pub struct LayoutEngine {
     tree: TaffyTree<TextContext>,
     nodes: HashMap<NodeId, Entry>,
+    content_paths: HashMap<NodeId, Vec<usize>>,
+    editor_paths: Vec<Vec<usize>>,
     pub changed: usize,
     pub theme: Theme,
     pub font_epoch: u64,
@@ -133,6 +136,8 @@ impl Default for LayoutEngine {
         Self {
             tree,
             nodes: HashMap::new(),
+            content_paths: HashMap::new(),
+            editor_paths: Vec::new(),
             changed: 0,
             theme: Theme::DARK,
             font_epoch: 0,
@@ -341,7 +346,14 @@ impl LayoutEngine {
         } else {
             let id = self.tree.new_with_children(style, &child_ids).unwrap();
             self.tree.set_node_context(id, context.clone()).unwrap();
-            self.nodes.insert(node.id, Entry { id, context });
+            self.nodes.insert(
+                node.id,
+                Entry {
+                    id,
+                    context,
+                    paint_slot: 0,
+                },
+            );
             self.changed += 1;
             id
         }
@@ -429,6 +441,16 @@ impl LayoutEngine {
             let e = self.nodes.remove(&id).unwrap();
             let _ = self.tree.remove(e.id);
         }
+        self.measure(id, width, height, text);
+        let mut output = self.output(root, 0., 0.);
+        self.content_paths = output.node.content_paths();
+        self.editor_paths.clear();
+        self.index_boxes(&output, &mut Vec::new());
+        output.position_overlays(width as f64, height as f64);
+        output
+    }
+
+    fn measure(&mut self, id: taffy::NodeId, width: f32, height: f32, text: &mut TextEngine) {
         self.measurements.clear();
         let measured_nodes = if self.diagnostics {
             self.nodes
@@ -481,17 +503,125 @@ impl LayoutEngine {
         let mut timings = timings.into_iter().collect::<Vec<_>>();
         timings.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         self.measurements=timings.into_iter().take(32).map(|(node,(ms,calls))|serde_json::json!({"node":node,"text_measure_ms":ms,"calls":calls})).collect();
-        let mut output = self.output(root, 0., 0.);
-        output.position_overlays(width as f64, height as f64);
-        output
     }
-    fn output(&self, node: Snapshot, x: f64, y: f64) -> BoxNode {
+
+    fn index_boxes(&mut self, b: &BoxNode, path: &mut Vec<usize>) {
+        if b.node.editing.is_some() {
+            self.editor_paths.push(path.clone());
+        }
+        for (slot, child) in b.children.iter().enumerate() {
+            self.nodes.get_mut(&child.node.id).unwrap().paint_slot = slot;
+            path.push(slot);
+            self.index_boxes(child, path);
+            path.pop();
+        }
+    }
+
+    /// Keep both the logical descendants in each snapshot and the flattened
+    /// paint tree current. Inline text is measured by its enclosing text box.
+    pub(crate) fn update_content(
+        &mut self,
+        root: &mut BoxNode,
+        updates: &[LeafUpdate],
+        runtime: &Runtime,
+        viewport: (f32, f32),
+        text: &mut TextEngine,
+    ) -> bool {
+        self.changed = 0;
+        self.measurements.clear();
+        // Check shared editors even when the change came from another branch.
+        for path in &self.editor_paths {
+            let mut b = &*root;
+            for &slot in path {
+                let Some(child) = b.children.get(slot) else {
+                    return false;
+                };
+                b = child;
+            }
+            let Some(state) = &b.node.editing else {
+                return false;
+            };
+            if runtime
+                .editor(b.node.id)
+                .is_none_or(|editor| !editor.matches_snapshot(state))
+            {
+                return false;
+            }
+        }
+        for update in updates {
+            let Some(path) = self.content_paths.get(&update.id) else {
+                // Selectable text can collapse its children in the snapshot.
+                return false;
+            };
+            let mut suffix = path.as_slice();
+            let mut b = &mut *root;
+            loop {
+                if !update.apply(&mut b.node, suffix) {
+                    return false;
+                }
+                let entry = self.nodes.get_mut(&b.node.id).unwrap();
+                if let Some(context) = &mut entry.context {
+                    let content = b.node.text_content();
+                    if content != context.text {
+                        context.text = content;
+                        self.tree
+                            .set_node_context(entry.id, Some(context.clone()))
+                            .unwrap();
+                        self.changed += 1;
+                    }
+                    break;
+                }
+                // Fragments have no box. The next painted child may also be
+                // in a different slot because z-order is independent of logical order.
+                let mut node = &b.node;
+                let mut next = None;
+                while let Some((&slot, rest)) = suffix.split_first() {
+                    node = &node.children[slot];
+                    suffix = rest;
+                    if let Some(entry) = self.nodes.get(&node.id) {
+                        next = Some((node.id, entry.paint_slot));
+                        break;
+                    }
+                }
+                let Some((id, slot)) = next else { break };
+                let Some(child) = b.children.get_mut(slot).filter(|child| child.node.id == id)
+                else {
+                    return false;
+                };
+                b = child;
+            }
+        }
+        if self.changed != 0 {
+            self.measure(self.nodes[&0].id, viewport.0, viewport.1, text);
+            self.refresh_rects(root, 0., 0.);
+        }
+        true
+    }
+
+    fn refresh_rects(&self, b: &mut BoxNode, x: f64, y: f64) {
+        b.rect = self.rect(&b.node, x, y);
+        for child in &mut b.children {
+            self.refresh_rects(child, b.rect.x0, b.rect.y0);
+        }
+    }
+
+    fn rect(&self, node: &Snapshot, x: f64, y: f64) -> Rect {
         let l = self.tree.layout(self.nodes[&node.id].id).unwrap();
         let x = x + f64::from(l.location.x + node.style.translate.0);
         let y = y + f64::from(l.location.y + node.style.translate.1);
+        Rect::new(
+            x,
+            y,
+            x + f64::from(l.size.width),
+            y + f64::from(l.size.height),
+        )
+    }
+
+    fn output(&self, node: Snapshot, x: f64, y: f64) -> BoxNode {
+        let rect = self.rect(&node, x, y);
         let mut children = children(&node)
             .into_iter()
-            .map(|child| self.output(child.clone(), x, y))
+            .map(|child| self.output(child.clone(), rect.x0, rect.y0))
             .collect::<Vec<_>>();
         // Paint and hit testing share this order; runtime ownership and Tab order
         // retain their original construction order. Overlay layers remain on top.
@@ -500,12 +630,7 @@ impl LayoutEngine {
         }
         BoxNode {
             node,
-            rect: Rect::new(
-                x,
-                y,
-                x + f64::from(l.size.width),
-                y + f64::from(l.size.height),
-            ),
+            rect,
             children,
         }
     }

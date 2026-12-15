@@ -317,7 +317,7 @@ pub fn keyed<T, K: ToString>(
             .collect(),
     )
 }
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SourceLocation {
     pub file: &'static str,
     pub line: u32,
@@ -345,6 +345,24 @@ pub struct Snapshot {
     pub children: Vec<Snapshot>,
 }
 impl Snapshot {
+    /// Child indices in this projection, including fragments and inline text.
+    /// Rebuild after structural changes or moving overlays into paint order.
+    pub fn content_paths(&self) -> HashMap<NodeId, Vec<usize>> {
+        fn walk(s: &Snapshot, path: &mut Vec<usize>, index: &mut HashMap<NodeId, Vec<usize>>) {
+            if s.children.is_empty() && matches!(s.kind, Kind::Text | Kind::Canvas) {
+                index.insert(s.id, path.clone());
+            }
+            for (slot, child) in s.children.iter().enumerate() {
+                path.push(slot);
+                walk(child, path, index);
+                path.pop();
+            }
+        }
+        let mut index = HashMap::new();
+        walk(self, &mut Vec::new(), &mut index);
+        index
+    }
+
     pub fn focusable(&self) -> bool {
         !self.control.disabled
             && !self.control.hidden
@@ -401,6 +419,105 @@ pub struct Commit {
     pub nodes_changed: usize,
     pub scopes_unmounted: usize,
 }
+/// A binding replaced just the content of an existing leaf. The mount still
+/// receives the full new node, including any replacement event handlers.
+pub struct LeafUpdate {
+    pub id: NodeId,
+    pub text: String,
+    pub drawing: Option<Rc<drawing::CanvasScene>>,
+    pub camera: drawing::Camera,
+}
+impl LeafUpdate {
+    /// The caller must supply a path in the destination tree's own order.
+    pub fn apply(&self, mut node: &mut Snapshot, path: &[usize]) -> bool {
+        for &slot in path {
+            let Some(child) = node.children.get_mut(slot) else {
+                return false;
+            };
+            node = child;
+        }
+        if node.id != self.id {
+            return false;
+        }
+        node.text.clone_from(&self.text);
+        node.drawing.clone_from(&self.drawing);
+        node.camera = self.camera;
+        true
+    }
+}
+
+struct RetainedSnapshot {
+    root: Rc<Snapshot>,
+    paths: HashMap<NodeId, Vec<usize>>,
+    editors: Vec<(Editor, editing::EditorStamp)>,
+}
+
+impl RetainedSnapshot {
+    fn apply(&mut self, updates: &[LeafUpdate]) -> bool {
+        // Never mutate a snapshot still held by a reader. Rebuild lazily
+        // instead of eagerly copying a tree the next frame may replace.
+        let Some(root) = Rc::get_mut(&mut self.root) else {
+            return false;
+        };
+        updates.iter().all(|update| {
+            self.paths
+                .get(&update.id)
+                .is_some_and(|path| update.apply(root, path))
+        })
+    }
+}
+
+impl Node {
+    fn interactive(&self) -> bool {
+        self.on_click.is_some()
+            || self.on_input.is_some()
+            || self.drawing.is_some()
+            || self.on_scroll.is_some()
+            || self.on_scroll_to.is_some()
+            || self.control.editable
+            || self.drag_source.is_some()
+            || self.drop_target.is_some()
+            || !self.listeners.is_empty()
+            || matches!(self.kind, Kind::Button | Kind::Input)
+    }
+
+    fn leaf_update(&self, parent: &Mounted) -> Option<LeafUpdate> {
+        let [child] = parent.children.as_slice() else {
+            return None;
+        };
+        let child = child.borrow();
+        let old = &child.node;
+        if !matches!(self.kind, Kind::Text | Kind::Canvas)
+            || self.binding.is_some()
+            || self.component.is_some()
+            || !self.children.is_empty()
+            || !child.children.is_empty()
+            || !compatible(old, self)
+            || self.editing.is_some()
+            || old.editing.is_some()
+            || self.control.editable
+            || self.control.selectable
+            || self.control.password()
+            || self.control != old.control
+            || self.style != old.style
+            || self.id != old.id
+            || self.label != old.label
+            || self.role != old.role
+            || self.position != old.position
+            || self.source != old.source
+            || self.interactive() != old.interactive()
+            || self.drag_source.is_some() != old.drag_source.is_some()
+        {
+            return None;
+        }
+        Some(LeafUpdate {
+            id: child.id,
+            text: self.text.clone(),
+            drawing: self.drawing.clone(),
+            camera: self.camera,
+        })
+    }
+}
 struct Owner {
     parent: Option<u64>,
     signals: Vec<u64>,
@@ -454,6 +571,7 @@ struct Inner {
     committing: Rc<Cell<bool>>,
     next: u64,
     owners: HashMap<u64, Owner>,
+    editors: HashMap<NodeId, Editor>,
     values: HashMap<u64, Value>,
     observers: HashMap<u64, Observer>,
     dirty: BTreeSet<(Phase, u64)>,
@@ -739,6 +857,7 @@ fn dispose(i: &Rc<RefCell<Inner>>, m: &Mount) {
     }
     let (values, observers, cleanups, context) = {
         let mut b = i.borrow_mut();
+        b.editors.remove(&m.borrow().id);
         let Some(mut o) = b.owners.remove(&id) else {
             return;
         };
@@ -825,6 +944,11 @@ fn reconcile(
             }
         }
         let retired = std::mem::replace(&mut m.borrow_mut().node, node.clone());
+        if let Some(editor) = &node.editing {
+            i.borrow_mut().editors.insert(m.borrow().id, editor.clone());
+        } else if retired.editing.is_some() {
+            i.borrow_mut().editors.remove(&m.borrow().id);
+        }
         drop(retired);
         if let Some(f) = node.binding {
             let scope = m.borrow().scope.clone();
@@ -864,6 +988,9 @@ fn reconcile(
         scope: scope.clone(),
         children: vec![],
     }));
+    if let Some(editor) = &node.editing {
+        i.borrow_mut().editors.insert(m.borrow().id, editor.clone());
+    }
     if let Some(r) = &node.node_ref {
         r.0.set(Some(m.borrow().id));
     }
@@ -922,12 +1049,10 @@ fn reconcile_children(i: &Rc<RefCell<Inner>>, parent: &Mount, nodes: Vec<Node>) 
     }
     parent.borrow_mut().children = result;
 }
-fn run_job(i: &Rc<RefCell<Inner>>, id: u64) {
+fn run_job(i: &Rc<RefCell<Inner>>, id: u64) -> Option<LeafUpdate> {
     let (job, cleanup) = {
         let mut b = i.borrow_mut();
-        let Some(o) = b.observers.get_mut(&id) else {
-            return;
-        };
+        let o = b.observers.get_mut(&id)?;
         let (job, cleanup, dependencies) = (
             o.job.clone(),
             o.cleanup.take(),
@@ -946,8 +1071,10 @@ fn run_job(i: &Rc<RefCell<Inner>>, id: u64) {
         Job::View(f, m) => {
             if let Some(m) = m.upgrade() {
                 let node = f();
+                let update = node.leaf_update(&m.borrow());
                 reconcile_children(i, &m, vec![node]);
                 i.borrow_mut().stats.components_rendered += 1;
+                return update;
             }
         }
         Job::Memo(f) => f(),
@@ -962,6 +1089,7 @@ fn run_job(i: &Rc<RefCell<Inner>>, id: u64) {
             }
         }
     }
+    None
 }
 pub struct Runtime {
     inner: Rc<RefCell<Inner>>,
@@ -969,6 +1097,8 @@ pub struct Runtime {
     effect_cascade: usize,
     pointer_captures: HashMap<u64, NodeId>,
     model_epoch: u64,
+    view_epoch: u64,
+    retained: RefCell<Option<RetainedSnapshot>>,
 }
 impl Runtime {
     pub fn new(f: impl Fn(Scope) -> View + 'static) -> Self {
@@ -976,6 +1106,7 @@ impl Runtime {
             committing: Rc::new(Cell::new(false)),
             next: 1,
             owners: HashMap::new(),
+            editors: HashMap::new(),
             values: HashMap::new(),
             observers: HashMap::new(),
             dirty: BTreeSet::new(),
@@ -992,6 +1123,8 @@ impl Runtime {
             effect_cascade: 0,
             pointer_captures: HashMap::new(),
             model_epoch: 0,
+            view_epoch: 0,
+            retained: RefCell::new(None),
         };
         rt.flush();
         rt
@@ -1001,8 +1134,18 @@ impl Runtime {
         drop(previous);
     }
     pub fn flush(&mut self) -> Commit {
+        self.flush_with_updates().0
+    }
+    /// A retained layout can only apply deltas from consecutive view commits.
+    pub fn view_epoch(&self) -> u64 {
+        self.view_epoch
+    }
+    /// Returns updates only when they cover the entire view commit. A single
+    /// structural change or nested mount requires a fresh snapshot instead.
+    pub fn flush_with_updates(&mut self) -> (Commit, Option<Vec<LeafUpdate>>) {
         let _commit = CommitGuard::enter(self.inner.borrow().committing.clone());
         self.inner.borrow_mut().stats = Commit::default();
+        let mut updates = Vec::new();
         let mut runs = HashMap::<u64, usize>::new();
         let mut total = 0;
         loop {
@@ -1025,7 +1168,9 @@ impl Runtime {
                 total <= 1_000_000,
                 "reactive commit exceeded its work limit"
             );
-            run_job(&self.inner, id);
+            if let Some(update) = run_job(&self.inner, id) {
+                updates.push(update);
+            }
         }
         let effects = {
             let b = self.inner.borrow();
@@ -1035,7 +1180,7 @@ impl Runtime {
                 .collect::<Vec<_>>()
         };
         for id in effects {
-            run_job(&self.inner, id)
+            run_job(&self.inner, id);
         }
         if self.needs_update() {
             self.effect_cascade += 1;
@@ -1058,13 +1203,56 @@ impl Runtime {
             ids(&self.root, &mut alive);
             self.pointer_captures.retain(|_, id| alive.contains(id));
         }
-        self.inner.borrow().stats
+        let stats = self.inner.borrow().stats;
+        if stats.components_rendered != 0 {
+            self.view_epoch = self.view_epoch.wrapping_add(1);
+        }
+        let complete = !updates.is_empty()
+            && stats.components_rendered == updates.len()
+            && stats.nodes_changed == updates.len()
+            && stats.scopes_unmounted == 0;
+        if stats.components_rendered != 0 {
+            let cache = self.retained.get_mut();
+            if !complete || !cache.as_mut().is_some_and(|tree| tree.apply(&updates)) {
+                *cache = None;
+            }
+        }
+        (stats, complete.then_some(updates))
     }
     pub fn needs_update(&self) -> bool {
         !self.inner.borrow().dirty.is_empty()
     }
     pub fn snapshot(&self) -> Snapshot {
-        fn snap(m: &Mount, parent_disabled: bool) -> Snapshot {
+        self.build_snapshot(&mut |_: &Editor| {})
+    }
+
+    /// Read the committed tree without cloning it. Later commits leave live
+    /// readers unchanged. Use snapshot() for a separately owned mutable tree.
+    pub fn shared_snapshot(&self) -> Rc<Snapshot> {
+        let mut cache = self.retained.borrow_mut();
+        if let Some(tree) = cache.as_ref() {
+            if tree
+                .editors
+                .iter()
+                .all(|(editor, stamp)| editor.stamp() == *stamp)
+            {
+                return tree.root.clone();
+            }
+        }
+        let mut editors = Vec::new();
+        let root = Rc::new(self.build_snapshot(&mut |editor| {
+            editors.push((editor.clone(), editor.stamp()));
+        }));
+        *cache = Some(RetainedSnapshot {
+            paths: root.content_paths(),
+            root: root.clone(),
+            editors,
+        });
+        root
+    }
+
+    fn build_snapshot(&self, watch: &mut impl FnMut(&Editor)) -> Snapshot {
+        fn snap(m: &Mount, parent_disabled: bool, watch: &mut impl FnMut(&Editor)) -> Snapshot {
             let b = m.borrow();
             // Dispatch already rejects input through a disabled ancestor.
             // Focus and host semantics need the same effective control state.
@@ -1073,7 +1261,7 @@ impl Runtime {
             let mut children: Vec<_> = b
                 .children
                 .iter()
-                .map(|child| snap(child, control.disabled))
+                .map(|child| snap(child, control.disabled, watch))
                 .collect();
             if b.node.control.selectable {
                 // Text/Paragraph children are text content, not a second
@@ -1090,46 +1278,42 @@ impl Runtime {
                 }
                 children.clear();
             }
+            let editing = b.node.editing.as_ref().map(|editor| {
+                watch(editor);
+                editor.snapshot()
+            });
+            let text = if let Some(state) = &editing {
+                state.text.clone()
+            } else if b.node.control.password() {
+                "•".repeat(b.node.text.chars().count())
+            } else {
+                b.node.text.clone()
+            };
             Snapshot {
                 source: b.node.source.clone(),
                 owner: b.scope.id,
                 component: b.node.component.as_ref().map(|(name, _)| *name),
                 control,
-                editing: b.node.editing.as_ref().map(Editor::snapshot),
+                editing,
                 id: b.id,
                 role: b.node.role,
                 position: b.node.position,
                 drawing: b.node.drawing.clone(),
                 camera: b.node.camera,
                 kind: b.node.kind,
-                text: if let Some(e) = &b.node.editing {
-                    e.snapshot().text
-                } else if b.node.control.password() {
-                    "•".repeat(b.node.text.chars().count())
-                } else {
-                    b.node.text.clone()
-                },
+                text,
                 style: b.node.style.clone(),
                 app_id: b.node.id.clone(),
                 label: b.node.label.clone(),
-                interactive: b.node.on_click.is_some()
-                    || b.node.on_input.is_some()
-                    || b.node.drawing.is_some()
-                    || b.node.on_scroll.is_some()
-                    || b.node.on_scroll_to.is_some()
-                    || b.node.control.editable
-                    || b.node.drag_source.is_some()
-                    || b.node.drop_target.is_some()
-                    || !b.node.listeners.is_empty()
-                    || matches!(b.node.kind, Kind::Button | Kind::Input),
+                interactive: b.node.interactive(),
                 draggable: b.node.drag_source.is_some(),
                 children,
             }
         }
-        snap(&self.root, false)
+        snap(&self.root, false, watch)
     }
     pub fn semantics(&self) -> SemanticNode {
-        fn sem(mut s: Snapshot) -> SemanticNode {
+        fn sem(s: &Snapshot) -> SemanticNode {
             let role = if s.control.selectable {
                 "textbox"
             } else {
@@ -1142,14 +1326,14 @@ impl Runtime {
                 })
             };
             let focusable = s.focusable();
-            let label = s.label.take().unwrap_or_else(|| {
+            let label = s.label.clone().unwrap_or_else(|| {
                 if matches!(s.kind, Kind::Button | Kind::Text) {
                     s.text_content()
                 } else {
                     s.text.clone()
                 }
             });
-            let mut control = s.control;
+            let mut control = s.control.clone();
             if matches!(role, "slider" | "progressbar") && control.value_now.is_none() {
                 control.value_now = s
                     .text
@@ -1175,16 +1359,16 @@ impl Runtime {
                 value: if control.password() {
                     String::new()
                 } else if s.kind == Kind::Input || control.editable || s.role == Some("slider") {
-                    s.text
+                    s.text.clone()
                 } else {
                     String::new()
                 },
                 control,
-                app_id: s.app_id,
-                children: s.children.into_iter().map(sem).collect(),
+                app_id: s.app_id.clone(),
+                children: s.children.iter().map(sem).collect(),
             }
         }
-        sem(self.snapshot())
+        sem(&self.shared_snapshot())
     }
     fn find(&self, id: u64) -> Option<Node> {
         fn find(m: &Mount, id: u64) -> Option<Node> {
@@ -1241,7 +1425,7 @@ impl Runtime {
         Some(node.editing.map_or(node.text, |editor| editor.value()))
     }
     pub fn editor(&self, id: NodeId) -> Option<Editor> {
-        self.find(id)?.editing
+        self.inner.borrow().editors.get(&id).cloned()
     }
     pub fn model_epoch(&self) -> u64 {
         self.model_epoch
@@ -1754,7 +1938,7 @@ impl Runtime {
         }
     }
     pub fn click_id(&mut self, id: &str) -> bool {
-        self.snapshot()
+        self.shared_snapshot()
             .find(id)
             .map(|n| n.id)
             .is_some_and(|id| self.click(id, 0., 0.))
@@ -1806,6 +1990,79 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn shared_snapshots_reuse_unobserved_storage_and_isolate_readers() {
+        let out = Rc::new(RefCell::new(None));
+        let saved = out.clone();
+        let mut rt = Runtime::new(move |cx| {
+            let value = cx.signal("one");
+            *saved.borrow_mut() = Some(value.clone());
+            dynamic(move || Node::text(value.get()).id("label"))
+        });
+        let value = out.take().unwrap();
+        let first = rt.shared_snapshot();
+        assert!(Rc::ptr_eq(&first, &rt.shared_snapshot()));
+        value.set("two").unwrap();
+        rt.flush();
+        assert_eq!(first.find("label").unwrap().text, "one");
+        let second = rt.shared_snapshot();
+        assert_eq!(second.find("label").unwrap().text, "two");
+        let storage = Rc::as_ptr(&second);
+        drop(second);
+        value.set("three").unwrap();
+        rt.flush();
+        assert_eq!(
+            Rc::as_ptr(&rt.retained.borrow().as_ref().unwrap().root),
+            storage
+        );
+        assert_eq!(rt.semantics().find("label").unwrap().label, "three");
+        let mut owned = rt.snapshot();
+        owned.children.clear();
+        assert_eq!(rt.shared_snapshot().find("label").unwrap().text, "three");
+    }
+
+    #[test]
+    fn shared_snapshot_tracks_external_editor_changes_and_releases_unmounted_fields() {
+        let editor = Editor::new("abc");
+        let field = editor.clone();
+        let out = Rc::new(RefCell::new(None));
+        let saved = out.clone();
+        let mut rt = Runtime::new(move |cx| {
+            let show = cx.signal(true);
+            *saved.borrow_mut() = Some(show.clone());
+            let field = field.clone();
+            dynamic(move || {
+                show.get()
+                    .then(|| Node::new(Kind::Input).id("field").editing(field.clone()))
+            })
+        });
+        let state = || {
+            rt.shared_snapshot()
+                .find("field")
+                .unwrap()
+                .editing
+                .clone()
+                .unwrap()
+        };
+        assert!(!state().composing);
+        editor.composition_start().unwrap();
+        assert!(state().composing);
+        editor.composition_cancel();
+        editor.viewport(10., None, 2.);
+        assert!(editor.scroll_by(5.));
+        assert_eq!(state().scroll_y, 5.);
+        editor.clone().with_password(true);
+        assert_eq!(state().text, "•••");
+        editor.set_read_only(true);
+        assert!(state().read_only);
+        let id = rt.shared_snapshot().find("field").unwrap().id;
+        assert!(rt.editor(id).is_some());
+        out.take().unwrap().set(false).unwrap();
+        rt.flush();
+        assert!(rt.editor(id).is_none());
+        assert!(rt.shared_snapshot().find("field").is_none());
+    }
 
     #[test]
     fn replacing_a_key_preserves_the_new_node_ref() {
