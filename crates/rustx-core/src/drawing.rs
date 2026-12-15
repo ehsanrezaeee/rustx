@@ -68,6 +68,14 @@ impl Transform {
         ))
     }
     pub fn bounds(self, r: Bounds) -> Bounds {
+        if let [1., 0., 0., 1., dx, dy] = self.0 {
+            return Bounds {
+                x0: r.x0 + dx,
+                y0: r.y0 + dy,
+                x1: r.x1 + dx,
+                y1: r.y1 + dy,
+            };
+        }
         let points = [
             self.point(r.x0, r.y0),
             self.point(r.x1, r.y0),
@@ -393,17 +401,28 @@ impl CanvasScene {
             return vec![];
         }
         let cells = Cells::new(b);
-        let mut ids = if cells.count() > 4096 {
-            (0..self.len()).collect()
-        } else {
-            let mut ids = self.large.as_ref().clone();
-            for key in cells.keys() {
-                if let Some(v) = self.buckets.get(&key) {
-                    ids.extend_from_slice(v);
-                }
-            }
-            ids
+        // A wide viewport can touch nearly every bucket. Walk pages in
+        // paint order instead of sorting and deduplicating a dense list.
+        let scan = || {
+            self.pages
+                .iter()
+                .flat_map(|page| page.iter())
+                .enumerate()
+                .filter_map(|(i, shape)| shape.paint_bounds().intersects(b).then_some(i))
+                .collect()
         };
+        if cells.count() > 4096 {
+            return scan();
+        }
+        let mut ids = self.large.as_ref().clone();
+        for key in cells.keys() {
+            if let Some(v) = self.buckets.get(&key) {
+                if ids.len() + v.len() >= self.len() / 2 {
+                    return scan();
+                }
+                ids.extend_from_slice(v);
+            }
+        }
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|i| self.shape(*i).paint_bounds().intersects(b));
@@ -458,6 +477,30 @@ impl CanvasScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_queries_preserve_order_across_bucket_and_page_boundaries() {
+        let shapes = (0..140)
+            .map(|i| {
+                let mut shape = DrawShape::rect(i, Bounds::new(i as f64 * 8., 4., 30., 20.), 0);
+                if i % 3 == 0 {
+                    shape.transform = Transform::rotate(0.1);
+                }
+                shape
+            })
+            .collect();
+        let scene = CanvasScene::new(shapes)
+            .unwrap()
+            .translate_shape(130, -930., 0.)
+            .unwrap();
+        for width in [15., 800., 2_000_000.] {
+            let area = Bounds::new(50., 0., width, 80.);
+            let expected: Vec<_> = (0..scene.len())
+                .filter(|&i| scene.shape(i).paint_bounds().intersects(area))
+                .collect();
+            assert_eq!(scene.query(area), expected);
+        }
+    }
+
     #[test]
     fn incremental_moves_match_rebuilding_the_scene() {
         let mut shapes: Vec<_> = (0..130)

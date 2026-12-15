@@ -42,6 +42,9 @@ impl BoxNode {
         }
     }
     pub fn position_overlays(&mut self, width: f64, height: f64) {
+        if !self.children.iter().any(|layer| layer.node.control.overlay) {
+            return;
+        }
         fn index(b: &BoxNode, anchors: &mut HashMap<String, Rect>) {
             if let Some(id) = &b.node.app_id {
                 anchors.insert(id.clone(), b.rect);
@@ -138,7 +141,7 @@ impl Default for LayoutEngine {
         }
     }
 }
-fn flatten(n: &Snapshot, out: &mut Vec<Snapshot>) {
+fn flatten<'a>(n: &'a Snapshot, out: &mut Vec<&'a Snapshot>) {
     if n.control.hidden {
         return;
     }
@@ -147,10 +150,10 @@ fn flatten(n: &Snapshot, out: &mut Vec<Snapshot>) {
             flatten(c, out)
         }
     } else {
-        out.push(n.clone())
+        out.push(n)
     }
 }
-fn children(n: &Snapshot) -> Vec<Snapshot> {
+fn children(n: &Snapshot) -> Vec<&Snapshot> {
     let mut out = vec![];
     if !matches!(
         n.kind,
@@ -307,7 +310,7 @@ impl LayoutEngine {
                 epoch: self.font_epoch,
             });
         let child_ids: Vec<_> = children(node)
-            .iter()
+            .into_iter()
             .map(|c| {
                 self.sync(
                     c,
@@ -350,18 +353,45 @@ impl LayoutEngine {
         height: f32,
         text: &mut TextEngine,
     ) -> BoxNode {
-        let mut responsive = snapshot.clone();
+        self.compute_owned(snapshot.clone(), width, height, text)
+    }
+
+    pub(crate) fn compute_owned(
+        &mut self,
+        mut root: Snapshot,
+        width: f32,
+        height: f32,
+        text: &mut TextEngine,
+    ) -> BoxNode {
         fn resolve(n: &mut Snapshot, width: f32, theme: Theme) {
             n.style = n.style.resolve(width, theme);
             for c in &mut n.children {
                 resolve(c, width, theme);
             }
         }
-        resolve(&mut responsive, width, self.theme);
-        let snapshot = &responsive;
+        resolve(&mut root, width, self.theme);
         let mut roots = vec![];
-        flatten(snapshot, &mut roots);
-        let mut root = snapshot.clone();
+        // The runtime root is a fragment. Move its children into layout
+        // while keeping the public compute method usable for arbitrary nodes.
+        fn take_roots(n: Snapshot, out: &mut Vec<Snapshot>) {
+            if n.control.hidden {
+                return;
+            }
+            if n.kind == Kind::Fragment {
+                for child in n.children {
+                    take_roots(child, out);
+                }
+            } else {
+                out.push(n);
+            }
+        }
+        if root.kind == Kind::Fragment && !root.control.hidden {
+            for child in std::mem::take(&mut root.children) {
+                take_roots(child, &mut roots);
+            }
+        } else if !root.control.hidden {
+            roots.push(root.clone());
+        }
         root.id = 0;
         root.kind = Kind::Div;
         root.text.clear();
@@ -451,17 +481,17 @@ impl LayoutEngine {
         let mut timings = timings.into_iter().collect::<Vec<_>>();
         timings.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         self.measurements=timings.into_iter().take(32).map(|(node,(ms,calls))|serde_json::json!({"node":node,"text_measure_ms":ms,"calls":calls})).collect();
-        let mut output = self.output(&root, 0., 0.);
+        let mut output = self.output(root, 0., 0.);
         output.position_overlays(width as f64, height as f64);
         output
     }
-    fn output(&self, node: &Snapshot, x: f64, y: f64) -> BoxNode {
+    fn output(&self, node: Snapshot, x: f64, y: f64) -> BoxNode {
         let l = self.tree.layout(self.nodes[&node.id].id).unwrap();
         let x = x + f64::from(l.location.x + node.style.translate.0);
         let y = y + f64::from(l.location.y + node.style.translate.1);
-        let mut children = children(node)
-            .iter()
-            .map(|child| self.output(child, x, y))
+        let mut children = children(&node)
+            .into_iter()
+            .map(|child| self.output(child.clone(), x, y))
             .collect::<Vec<_>>();
         // Paint and hit testing share this order; runtime ownership and Tab order
         // retain their original construction order. Overlay layers remain on top.
@@ -469,7 +499,7 @@ impl LayoutEngine {
             children.sort_by_key(|child| (child.node.control.overlay, child.node.style.z_index));
         }
         BoxNode {
-            node: node.clone(),
+            node,
             rect: Rect::new(
                 x,
                 y,

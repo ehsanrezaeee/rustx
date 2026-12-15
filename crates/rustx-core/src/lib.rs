@@ -1129,7 +1129,7 @@ impl Runtime {
         snap(&self.root, false)
     }
     pub fn semantics(&self) -> SemanticNode {
-        fn sem(s: Snapshot) -> SemanticNode {
+        fn sem(mut s: Snapshot) -> SemanticNode {
             let role = if s.control.selectable {
                 "textbox"
             } else {
@@ -1141,7 +1141,15 @@ impl Runtime {
                     _ => "group",
                 })
             };
-            let mut control = s.control.clone();
+            let focusable = s.focusable();
+            let label = s.label.take().unwrap_or_else(|| {
+                if matches!(s.kind, Kind::Button | Kind::Text) {
+                    s.text_content()
+                } else {
+                    s.text.clone()
+                }
+            });
+            let mut control = s.control;
             if matches!(role, "slider" | "progressbar") && control.value_now.is_none() {
                 control.value_now = s
                     .text
@@ -1158,26 +1166,20 @@ impl Runtime {
                 };
             }
             SemanticNode {
-                control,
-                focusable: s.focusable(),
+                focusable,
                 draggable: s.draggable,
                 position: s.position,
                 id: s.id,
                 role,
-                label: s.label.clone().unwrap_or_else(|| {
-                    if matches!(s.kind, Kind::Button | Kind::Text) {
-                        s.text_content()
-                    } else {
-                        s.text.clone()
-                    }
-                }),
-                value: if s.control.password() {
+                label,
+                value: if control.password() {
                     String::new()
-                } else if s.kind == Kind::Input || s.control.editable || s.role == Some("slider") {
-                    s.text.clone()
+                } else if s.kind == Kind::Input || control.editable || s.role == Some("slider") {
+                    s.text
                 } else {
                     String::new()
                 },
+                control,
                 app_id: s.app_id,
                 children: s.children.into_iter().map(sem).collect(),
             }
@@ -1311,6 +1313,21 @@ impl Runtime {
             .find_map(Self::active_modal)
             .or_else(|| b.node.control.modal.then_some(b.id))
     }
+
+    /// Check the live mount tree even when changes were flushed before layout.
+    #[doc(hidden)]
+    pub fn outside_active_modal(&self, target: NodeId) -> bool {
+        fn contains(m: &Mount, modal: NodeId, target: NodeId, inside: bool) -> bool {
+            let b = m.borrow();
+            let inside = inside || b.id == modal;
+            (inside && b.id == target)
+                || b.children
+                    .iter()
+                    .any(|c| contains(c, modal, target, inside))
+        }
+        Self::active_modal(&self.root)
+            .is_some_and(|modal| !contains(&self.root, modal, target, false))
+    }
     // Validate before touching the editor. Dispatch checks alone happen too late.
     fn input_target(&self, id: NodeId) -> Option<Node> {
         fn find(m: &Mount, id: NodeId, modal: Option<NodeId>) -> Option<Node> {
@@ -1329,17 +1346,18 @@ impl Runtime {
     fn node_path(&self, target: NodeId) -> Vec<(NodeId, Node)> {
         fn path(m: &Mount, id: NodeId, out: &mut Vec<(NodeId, Node)>) -> bool {
             let b = m.borrow();
-            let before = out.len();
-            out.push((b.id, b.node.clone()));
             if b.id == id || b.children.iter().any(|c| path(c, id, out)) {
+                // Only clone the matched ancestry. Event callbacks can mutate
+                // the tree, so release all mount borrows before invoking them.
+                out.push((b.id, b.node.clone()));
                 true
             } else {
-                out.truncate(before);
                 false
             }
         }
         let mut nodes = Vec::new();
         path(&self.root, target, &mut nodes);
+        nodes.reverse();
         nodes
     }
 
@@ -1393,6 +1411,17 @@ impl Runtime {
         target: NodeId,
         data: EventData,
         origins: &HashMap<NodeId, (f64, f64)>,
+    ) -> DispatchResult {
+        self.dispatch_with_origin(target, data, &|id| origins.get(&id).copied())
+    }
+
+    /// Resolve layout coordinates only for listeners receiving this event.
+    #[doc(hidden)]
+    pub fn dispatch_with_origin(
+        &mut self,
+        target: NodeId,
+        data: EventData,
+        origin_for: &dyn Fn(NodeId) -> Option<(f64, f64)>,
     ) -> DispatchResult {
         if !data.is_valid() {
             return DispatchResult {
@@ -1456,7 +1485,7 @@ impl Runtime {
             for listener in &node.listeners {
                 if listener.kind == data.kind && listener.capture == capture {
                     state.borrow_mut().result.handled = true;
-                    let origin = origins.get(&id).copied().unwrap_or((0., 0.));
+                    let origin = origin_for(id).unwrap_or((0., 0.));
                     (listener.callback)(Event {
                         target,
                         current_target: id,

@@ -598,15 +598,13 @@ impl ApplicationHandler<()> for App {
                     return;
                 }
                 let scale = w.scale_factor();
-                self.engine.frame(
+                self.engine.prepare_frame(
                     (size.width as f64 / scale) as f32,
                     (size.height as f64 / scale) as f32,
                     scale,
+                    self.gpu.is_some(),
                 );
                 self.focus_input();
-                if let Some(accessibility) = &mut self.accessibility {
-                    accessibility.update(&self.engine);
-                }
                 let r = if let Some(g) = &mut self.gpu {
                     g.resize(size);
                     g.present(&self.engine)
@@ -616,6 +614,11 @@ impl ApplicationHandler<()> for App {
                 } else {
                     Ok(())
                 };
+                // Submit first so the GPU can run while we project the same
+                // committed tree. Keep accessibility current even on timeout.
+                if let Some(accessibility) = &mut self.accessibility {
+                    accessibility.update(&self.engine);
+                }
                 if matches!(r, Err(PresentError::Surface(SurfaceError::Timeout))) {
                     if !matches!(events.control_flow(), ControlFlow::WaitUntil(_)) {
                         events.set_control_flow(ControlFlow::WaitUntil(

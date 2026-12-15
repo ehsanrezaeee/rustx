@@ -125,6 +125,7 @@ pub struct Engine {
     pub world: Option<World>,
     pub boxes: Option<BoxNode>,
     pub scene: Scene,
+    gpu_scene_ready: bool,
     size: (f32, f32),
     scale: f64,
     dirty: bool,
@@ -171,6 +172,7 @@ impl Engine {
             world: None,
             boxes: None,
             scene: Scene::new(),
+            gpu_scene_ready: false,
             size: (0., 0.),
             scale: 1.,
             dirty: true,
@@ -241,16 +243,13 @@ impl Engine {
                 return result;
             }
         }
-        fn walk(b: &BoxNode, out: &mut std::collections::HashMap<NodeId, (f64, f64)>) {
-            out.insert(b.node.id, (b.rect.x0, b.rect.y0));
-            for child in &b.children {
-                walk(child, out);
+        fn origin(b: &BoxNode, id: NodeId) -> Option<(f64, f64)> {
+            if b.node.id == id {
+                return Some((b.rect.x0, b.rect.y0));
             }
+            b.children.iter().find_map(|child| origin(child, id))
         }
-        let mut origins = std::collections::HashMap::new();
-        if let Some(boxes) = &self.boxes {
-            walk(boxes, &mut origins);
-        }
+        let origin_for = |id| origin(self.boxes.as_ref()?, id);
         let captured = self.runtime.captured_pointer(event.pointer_id);
         if matches!(
             event.kind,
@@ -261,19 +260,6 @@ impl Engine {
                 | rustx_core::EventKind::Wheel
                 | rustx_core::EventKind::KeyDown
         ) {
-            fn modal(s: &rustx_core::Snapshot) -> Option<&rustx_core::Snapshot> {
-                if s.control.hidden {
-                    return None;
-                }
-                s.children
-                    .iter()
-                    .rev()
-                    .find_map(modal)
-                    .or_else(|| s.control.modal.then_some(s))
-            }
-            fn contains(s: &rustx_core::Snapshot, id: NodeId) -> bool {
-                s.id == id || s.children.iter().any(|c| contains(c, id))
-            }
             let effective = if matches!(
                 event.kind,
                 rustx_core::EventKind::PointerMove | rustx_core::EventKind::PointerUp
@@ -282,8 +268,7 @@ impl Engine {
             } else {
                 id
             };
-            let snapshot = self.runtime.snapshot();
-            if modal(&snapshot).is_some_and(|modal| !contains(modal, effective)) {
+            if self.runtime.outside_active_modal(effective) {
                 let mut result = rustx_core::DispatchResult {
                     default_prevented: true,
                     ..Default::default()
@@ -299,7 +284,7 @@ impl Engine {
                     cancel.pointer_type = event.pointer_type;
                     let cleanup = self
                         .runtime
-                        .dispatch_with_origins(effective, cancel, &origins);
+                        .dispatch_with_origin(effective, cancel, &origin_for);
                     result.pointer_released = cleanup.pointer_released;
                 }
                 return result;
@@ -320,7 +305,7 @@ impl Engine {
         let drag_press =
             (pointer_down && primary && event.pointer_type == rustx_core::PointerType::Mouse)
                 .then_some((pointer_id, point));
-        let mut result = self.runtime.dispatch_with_origins(id, event, &origins);
+        let mut result = self.runtime.dispatch_with_origin(id, event, &origin_for);
         let drag = self
             .text_drag
             .filter(|(pointer, _, _)| *pointer == pointer_id);
@@ -544,6 +529,16 @@ impl Engine {
         self.dirty = true;
     }
     pub fn frame(&mut self, width: f32, height: f32, scale: f64) -> bool {
+        self.prepare_frame(width, height, scale, true)
+    }
+
+    /// Prepare layout, editing and hit testing for CpuRenderer. The software
+    /// renderer reads boxes directly and doesn't consume the Vello scene.
+    pub fn cpu_frame(&mut self, width: f32, height: f32, scale: f64) -> bool {
+        self.prepare_frame(width, height, scale, false)
+    }
+
+    fn prepare_frame(&mut self, width: f32, height: f32, scale: f64, gpu: bool) -> bool {
         let started = if self.diagnostics.enabled {
             diagnostics::now()
         } else {
@@ -691,7 +686,7 @@ impl Engine {
             self.layout.diagnostics = self.diagnostics.enabled;
             self.boxes = Some(
                 self.layout
-                    .compute(&snapshot, width, height, &mut self.text),
+                    .compute_owned(snapshot, width, height, &mut self.text),
             );
             self.applied_scroll = 0.;
         }
@@ -710,8 +705,8 @@ impl Engine {
                 }
                 self.runtime.flush();
                 self.model_epoch = self.runtime.model_epoch();
-                self.boxes = Some(self.layout.compute(
-                    &self.runtime.snapshot(),
+                self.boxes = Some(self.layout.compute_owned(
+                    self.runtime.snapshot(),
                     width,
                     height,
                     &mut self.text,
@@ -720,7 +715,12 @@ impl Engine {
                 layout_changed = true;
             }
         }
-        if !self.dirty && !layout_changed && !resources_changed && self.scale == scale {
+        if !self.dirty
+            && !layout_changed
+            && !resources_changed
+            && self.scale == scale
+            && (!gpu || self.gpu_scene_ready)
+        {
             return false;
         }
         let laid_out = if self.diagnostics.enabled {
@@ -790,23 +790,37 @@ impl Engine {
             self.focus,
             &mut self.editor_revision,
         );
-        let logical = self.painter.build(
-            root,
-            &mut self.text,
-            &mut self.world,
-            Rect::new(0., 0., f64::from(width), height),
-            self.focus,
-        );
+        let viewport = Rect::new(0., 0., f64::from(width), height);
         self.scene.reset();
-        self.scene.append(&logical, Some(Affine::scale(scale)));
-        if let Some((shape, ink)) = self.drag_preview() {
-            self.scene.fill(
-                vello::peniko::Fill::NonZero,
-                Affine::scale(scale),
-                color(ink),
-                None,
-                &shape,
-            );
+        self.gpu_scene_ready = gpu;
+        if gpu {
+            if scale == 1. {
+                // Encode directly into the reusable target at device scale.
+                self.painter.build_into(
+                    &mut self.scene,
+                    root,
+                    &mut self.text,
+                    &mut self.world,
+                    viewport,
+                    self.focus,
+                );
+            } else {
+                let logical =
+                    self.painter
+                        .build(root, &mut self.text, &mut self.world, viewport, self.focus);
+                self.scene.append(&logical, Some(Affine::scale(scale)));
+            }
+            if let Some((shape, ink)) = self.drag_preview() {
+                self.scene.fill(
+                    vello::peniko::Fill::NonZero,
+                    Affine::scale(scale),
+                    color(ink),
+                    None,
+                    &shape,
+                );
+            }
+        } else {
+            self.painter.update_hits(root, viewport);
         }
         // Notify once per actual committed offset change. A cancelled wheel or
         // a scroll request clamped at a boundary produces no Scroll event.
@@ -1476,6 +1490,60 @@ mod focus_tests {
 
     fn button(id: &str) -> Node {
         Node::widget(Widget::Button).id(id).value(id)
+    }
+
+    #[test]
+    fn captured_moves_keep_listener_coordinates_and_cancel_on_modal_open() {
+        use rustx_core::{EventData, EventKind, EventPhase};
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let record = log.clone();
+        let mut engine = Engine::new(move |cx| {
+            let modal = OverlayState::new(&cx);
+            let show = modal.clone();
+            let listener = || {
+                let record = record.clone();
+                move |e: rustx_core::Event| {
+                    record.borrow_mut().push((e.phase, e.local_x, e.local_y));
+                }
+            };
+            Node::widget(Widget::Column).children(vec![
+                button("earlier-sibling"),
+                Node::widget(Widget::Column)
+                    .id("parent")
+                    .style(Style::column().padding(12.))
+                    .on_event_capture(EventKind::PointerMove, listener())
+                    .on_event(EventKind::PointerMove, listener())
+                    .children(vec![button("child")
+                        .on_event(EventKind::PointerMove, listener())
+                        .on_event(EventKind::PointerCancel, listener())]),
+                button("open").on_click(move |_| show.show()),
+                dialog(modal, "Review", button("inside")),
+            ])
+        });
+        engine.frame(400., 300., 1.);
+        let root = engine.boxes.as_ref().unwrap();
+        let child = root.find("child").unwrap();
+        let other = root.find("earlier-sibling").unwrap().node.id;
+        let open = root.find("open").unwrap().node.id;
+        let pos = child.rect.origin() + Vec2::new(3., 4.);
+        assert!(engine.runtime.capture_pointer(7, child.node.id));
+        let pointer = |kind| EventData::pointer(kind, 7, pos.x, pos.y);
+        engine.dispatch(other, pointer(EventKind::PointerMove));
+        assert_eq!(
+            log.take(),
+            [
+                (EventPhase::Capture, 15., 16.),
+                (EventPhase::Target, 3., 4.),
+                (EventPhase::Bubble, 15., 16.)
+            ]
+        );
+        engine.runtime.click(open, 0., 0.);
+        engine.runtime.flush();
+        // A queued release can arrive before layout has seen the dialog.
+        let release = engine.dispatch(other, pointer(EventKind::PointerUp));
+        assert!(release.default_prevented && release.pointer_released);
+        assert_eq!(log.take(), [(EventPhase::Target, 3., 4.)]);
+        assert_eq!(engine.runtime.captured_pointer(7), None);
     }
 
     #[test]

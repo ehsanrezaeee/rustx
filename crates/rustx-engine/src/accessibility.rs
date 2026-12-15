@@ -572,14 +572,17 @@ pub fn dispatch_action(engine: &mut Engine, request: ActionRequest) -> bool {
     }
 }
 
+type LatestTree = Arc<Mutex<Option<Arc<TreeUpdate>>>>;
+
 struct Activation {
-    latest: Arc<Mutex<Option<TreeUpdate>>>,
+    latest: LatestTree,
     proxy: EventLoopProxy<()>,
 }
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         let _ = self.proxy.send_event(());
-        self.latest.lock().ok().and_then(|tree| tree.clone())
+        let tree = self.latest.lock().ok()?.clone()?;
+        Some((*tree).clone())
     }
 }
 struct Actions {
@@ -602,7 +605,7 @@ impl DeactivationHandler for Deactivation {
 
 pub struct NativeAccessibility {
     adapter: accesskit_winit::Adapter,
-    latest: Arc<Mutex<Option<TreeUpdate>>>,
+    latest: LatestTree,
     receiver: mpsc::Receiver<ActionRequest>,
     scale: f64,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -650,10 +653,13 @@ impl NativeAccessibility {
                 .update(&mut update, engine.modal_openers.len());
             update
         };
+        // Keep the activation snapshot available without a second full copy
+        // on every frame when no accessibility client is listening.
+        let update = Arc::new(update);
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(update.clone());
         }
-        self.adapter.update_if_active(|| update);
+        self.adapter.update_if_active(|| (*update).clone());
     }
     pub fn dispatch_actions(&mut self, engine: &mut Engine) -> bool {
         let mut changed = false;

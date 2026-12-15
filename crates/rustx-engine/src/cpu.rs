@@ -91,9 +91,32 @@ fn axis_aligned_rect(transform: Affine, width: f64, height: f64, scale: f32) -> 
 }
 
 fn pixel_aligned(rect: Rect, limit: f32) -> bool {
+    // Both limits fit exactly in i32. A round trip tests the scanner's
+    // actual integer edges without computing four floating remainders.
     [rect.left(), rect.top(), rect.right(), rect.bottom()]
         .iter()
-        .all(|edge| edge.fract() == 0. && edge.abs() <= limit)
+        .all(|edge| edge.abs() <= limit && *edge == (*edge as i32) as f32)
+}
+
+// With integral edges, opaque paint and no mask every covered pixel is
+// replaced. Clip to the actual target too (it may be an opacity layer).
+#[inline(always)]
+fn fill_opaque(target: &mut Pixmap, rect: Rect, rgb: u32) {
+    let stride = target.width() as usize;
+    let left = (rect.left() as usize).min(stride);
+    let right = (rect.right() as usize).min(stride);
+    let top = (rect.top() as usize).min(target.height() as usize);
+    let bottom = (rect.bottom() as usize).min(target.height() as usize);
+    let ink = PremultipliedColorU8::from_rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255)
+        .unwrap();
+    let pixels = &mut target.pixels_mut()[top * stride..bottom * stride];
+    if left == 0 && right == stride {
+        pixels.fill(ink);
+    } else {
+        for row in pixels.chunks_exact_mut(stride) {
+            row[left..right].fill(ink);
+        }
+    }
 }
 
 impl CpuRenderer {
@@ -378,9 +401,13 @@ impl CpuRenderer {
             self.pixmap
                 .fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
         } else if let Some(c) = s.background {
-            paint.set_color(color(c, alpha));
-            self.pixmap
-                .fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
+            if mask.is_none() && alpha == 1. && s.radius == 0. && pixel_aligned(p.bounds(), 8191.) {
+                fill_opaque(&mut self.pixmap, p.bounds(), c);
+            } else {
+                paint.set_color(color(c, alpha));
+                self.pixmap
+                    .fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
+            }
         }
         if let Some((w, c)) = s.border {
             paint.set_color(color(c, alpha));
@@ -604,6 +631,22 @@ impl CpuRenderer {
                 if m.width == 0 || m.height == 0 {
                     continue;
                 }
+                let local = vello::kurbo::Affine::translate((
+                    g.x as f64 + m.xmin as f64 / scale as f64,
+                    g.y as f64 - (m.height as f64 + m.ymin as f64) / scale as f64,
+                )) * vello::kurbo::Affine::scale(1. / scale as f64);
+                let t = (vello::kurbo::Affine::scale(scale as f64) * transform * local).as_coeffs();
+                // Long pages still contain text outside the target. Reject
+                // translated glyphs before allocating and tinting their bitmap.
+                if let [1., 0., 0., 1., x, y] = t {
+                    if x + (m.width as f64) < -1.
+                        || y + (m.height as f64) < -1.
+                        || x > self.pixmap.width() as f64 + 1.
+                        || y > self.pixmap.height() as f64 + 1.
+                    {
+                        continue;
+                    }
+                }
                 let mut glyph = Pixmap::new(m.width as u32, m.height as u32).unwrap();
                 for (dst, a) in glyph.data_mut().chunks_exact_mut(4).zip(bytes) {
                     let a = (*a as f32 * alpha) as u16;
@@ -612,11 +655,6 @@ impl CpuRenderer {
                     dst[2] = ((ink & 255) as u16 * a / 255) as u8;
                     dst[3] = a as u8;
                 }
-                let local = vello::kurbo::Affine::translate((
-                    g.x as f64 + m.xmin as f64 / scale as f64,
-                    g.y as f64 - (m.height as f64 + m.ymin as f64) / scale as f64,
-                )) * vello::kurbo::Affine::scale(1. / scale as f64);
-                let t = (vello::kurbo::Affine::scale(scale as f64) * transform * local).as_coeffs();
                 self.pixmap.draw_pixmap(
                     0,
                     0,
@@ -652,7 +690,17 @@ impl CpuRenderer {
         let ids = scene.visible(b.node.camera, b.rect.width(), b.rect.height());
         self.drawing_visible += ids.len();
         let clip_bounds = clip.path.bounds();
+        let integral_clip = alpha == 1. && pixel_aligned(clip_bounds, 8191.);
+        let rect_clip = (integral_clip && b.node.style.radius == 0.).then_some(clip_bounds);
+        // For square rectangles the row fills are cheaper than building a
+        // second list of transforms and copying a retained canvas raster.
+        let direct = rect_clip.is_some()
+            && clip.ancestor.is_none()
+            && ids
+                .iter()
+                .all(|&id| matches!(scene.shape(id).primitive, Primitive::Rect { radius: 0. }));
         let frame = if clip.retain_pixels
+            && !direct
             && clip.ancestor.is_none()
             && alpha == 1.
             && !self.retained_canvas_this_frame
@@ -670,8 +718,6 @@ impl CpuRenderer {
         } else {
             None
         };
-        let integral_clip = alpha == 1. && pixel_aligned(clip_bounds, 8191.);
-        let rect_clip = (integral_clip && b.node.style.radius == 0.).then_some(clip_bounds);
         let mut canvas_mask = None;
         for (index, id) in ids.into_iter().enumerate() {
             if frame.as_ref().is_some_and(|frame| !frame.paints(index)) {
@@ -692,6 +738,10 @@ impl CpuRenderer {
                     let Some(clipped) = rect.intersect(&scissor) else {
                         continue;
                     };
+                    if clip.ancestor.is_none() {
+                        fill_opaque(&mut self.pixmap, clipped, shape.fill);
+                        continue;
+                    }
                     (Some(clipped), clip.ancestor)
                 }
                 _ => {
@@ -903,6 +953,64 @@ mod tests {
         Node, Style, Widget,
     };
     use std::rc::Rc;
+
+    #[test]
+    fn software_and_gpu_frames_share_clipped_hits_and_can_switch_while_idle() {
+        let mut engine = crate::Engine::new(|_| {
+            let button = Node::widget(Widget::Button)
+                .id("child")
+                .style(Style::row().width(80.).height(40.).background(0x456789));
+            Node::new(Kind::Div)
+                .style(Style::column().width(40.).height(40.).clip().radius(12.))
+                .children(vec![button])
+        });
+        let hits = |app: &crate::Engine| {
+            [(1., 1.), (20., 20.), (55., 20.)].map(|p| app.painter.hit(p.into()))
+        };
+        assert!(engine.cpu_frame(120., 80., 1.));
+        let id = engine
+            .boxes
+            .as_ref()
+            .unwrap()
+            .find("child")
+            .unwrap()
+            .node
+            .id;
+        assert_eq!(hits(&engine), [None, Some(id), None]);
+        assert!(engine.scene.encoding().draw_tags.is_empty());
+        assert!(!engine.cpu_frame(120., 80., 1.));
+        assert!(engine.frame(120., 80., 1.));
+        assert_eq!(hits(&engine), [None, Some(id), None]);
+        assert!(!engine.scene.encoding().draw_tags.is_empty());
+        assert!(!engine.frame(120., 80., 1.));
+        engine.focus_node(id);
+        assert!(engine.cpu_frame(120., 80., 1.));
+        assert_eq!(engine.focused_node(), Some(id));
+        assert_eq!(hits(&engine), [None, Some(id), None]);
+        assert!(engine.scene.encoding().draw_tags.is_empty());
+        assert!(engine.frame(120., 80., 2.));
+        assert_eq!(hits(&engine), [None, Some(id), None]);
+    }
+
+    #[test]
+    fn opaque_spans_match_rasterizer_at_target_edges() {
+        let mut actual = Pixmap::new(31, 23).unwrap();
+        let mut reference = actual.clone();
+        for (x, y, w, h, rgb) in [
+            (-4., -8., 50., 40., 0x123456),
+            (-5., 5., 18., 20., 0xff8040),
+            (7., -3., 12., 11., 0x0102fe),
+            (30., 22., 3., 5., 0x27da63),
+            (45., 0., 8., 5., 0xffffff),
+        ] {
+            let rect = Rect::from_xywh(x, y, w, h).unwrap();
+            let mut paint = Paint::default();
+            paint.set_color(color(rgb, 1.));
+            reference.fill_rect(rect, &paint, Transform::identity(), None);
+            fill_opaque(&mut actual, rect, rgb);
+            assert_eq!(reference.data(), actual.data());
+        }
+    }
 
     #[test]
     fn focus_and_selection_respect_ancestor_clips() {

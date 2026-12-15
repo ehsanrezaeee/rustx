@@ -18,20 +18,19 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 | Milestone | State and next work |
 | --- | --- |
 | RP-001 | V00 defines the scene editing, data workspace, telemetry, and startup reference workloads. Engine, Data, and Live telemetry provide the interactive workflows. The first four-way scene comparison is below. Other comparative workloads and real telemetry transport remain open. |
-| RP-005 | The M3 scene trials show a substantial CPU time gap against JavaScript. Reduce frame preparation and measure comparable end-to-end costs. The 2,000-shape CPU workload and retained CPU drag results provide fallback regression baselines. |
+| RP-005 | [Windows native CPU rendering](#windows-cpu-comparison) beat software Canvas 2D for the 2,000-rectangle grid. The [Windows GPU comparison](#v08-windows-scene-comparison) measures the Engine drag on a shared desktop clock. Full CPU accounting and sustained throughput remain open. |
 | RP-002, RP-003, RP-004, and RP-006 | Browser semantics cleanup, context isolation, browser resource accounting, and external-store snapshots have shipped. Real BFCache restoration and broader device checks remain open. |
 | RP-007 | Windows and macOS developer-package startup was verified. The current delivery builds from source and produces no app ZIP. Clean-machine and signed distribution checks remain open if binary distribution resumes. |
 | **RP-008** | Windows CPU checks cover keyboard focus, resize, and off-screen focus reveal, with UI Automation readback. Headless Edge, Debian 12 X11 under Xvfb, and a macOS Apple Silicon form passed nested focus reveal and dialog restoration. Disabled groups keep their descendants out of the tab order and expose disabled state to host semantics. In-app typed drag-and-drop with a Rust preview passed macOS CPU and Chrome Wasm CPU replays. Next replay nested scrolling on Windows and the form on a physical Linux desktop. Native pointer capture across window boundaries, clipboard, files, mixed DPI, multiple windows, and Wayland remain open. |
 | **RP-009** | A hands-on macOS Japanese – Romaji check placed the candidate window near the caret. A replay through the live macOS input context verified cancel, Japanese commit, and one-step undo. The macOS Applications demo exposed linked form labels and validation help through NSAccessibility, confined navigation to the active modal, and posted new feedback without repeating unchanged messages after Escape. VoiceOver and native input checks on Windows and Linux remain open. |
-| **RP-010** | The M3 Applications demo presented through Metal. An injected drawable timeout retried on Metal, and intentional wgpu device destruction in a native fixture recovered on CPU with text and focus intact. The Engine replay now includes Metal presentation feedback. Windows and Linux GPU validation, driver-induced loss, comparable input timestamps and sustained throughput remain open. |
 | **RP-008** | Windows Applications passed nested focus reveal, wheel chaining, and dialog restoration on CPU and Direct3D 12 with UI Automation readback. Headless Edge, Debian 12 X11 under Xvfb, and a macOS Apple Silicon form also passed nested focus reveal and dialog restoration. Disabled groups keep their descendants out of the tab order and expose disabled state to host semantics. In-app typed drag-and-drop with a Rust preview passed macOS CPU and Chrome Wasm CPU replays. Physical Linux desktop, native pointer capture across window boundaries, clipboard, files, mixed DPI, multiple windows, and Wayland remain open. |
 | **RP-009** | The macOS Japanese – Romaji checks covered candidate placement, cancel, Japanese commit, and one-step undo. macOS NSAccessibility and Windows UI Automation each verified linked form labels and validation descriptions, modal confinement, and one announcement request per new form message with no duplicate after Escape. Windows and Linux live IME, human screen-reader sessions, and Linux accessibility checks remain open. |
-| **RP-010** | The M3 Applications demo presented through Metal. Windows Applications and Engine passed Direct3D 12 frame submission. Controlled timeout retries and recovery from intentional wgpu device destruction passed on both platforms. The next benchmark measures the standalone Engine app through native GPU presentation. Linux GPU validation, driver-induced loss, and comparative latency and throughput measurements remain open. |
+| **RP-010** | The M3 presented through Metal. Windows passed Direct3D 12 submission checks and a Vulkan Engine replay with DXGI desktop timing. Controlled timeout retries and recovery from intentional wgpu device destruction passed on both platforms. Linux GPU validation, driver-induced loss, sustained throughput and physical input timing remain open. |
 | RP-011 | Verify browser input and accessibility on desktop and physical Android/iOS, including Safari and Firefox coverage. |
 
 ## Next milestone · Reduce interactive frame cost
 
-The [M3 comparison](#v08-m3-scene-comparison) found a large CPU time gap despite the cheaper scene update. Start by reducing the inspection and semantic data rebuilt and sent to the browser on each drag update. Measure layout tree cloning separately. Preserve the same output, editing and accessibility behavior. Repeat the [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) with a shared input timestamp, full CPU accounting and a scale 1 desktop run before claiming a speed advantage.
+The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. Profile the first drag update separately from subsequent moves and measure sustained update capacity at the same refresh rate. For the [M3 comparison](#v08-m3-scene-comparison), reduce inspection and semantic data rebuilt and sent to the browser on each update. Preserve editing, focus and accessibility behavior. The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
 
 ## V00 reference workloads
 
@@ -39,7 +38,7 @@ The [reference workload specifications](VISION_IMPLEMENTATION.md#v00--define-the
 
 | Workload | Current demo and evidence | Next required work |
 | --- | --- | --- |
-| Scene editing | **Engine** runs the 10,000-shape workflow. Five interleaved trials compared Metal, Wasm WebGPU and two JavaScript paths at scale 2. | V08 needs comparable CPU and latency endpoints and tighter visual parity. V04 extends platform coverage. |
+| Scene editing | **Engine** runs the 10,000-shape workflow. The M3 trials cover Metal, Wasm WebGPU and two JavaScript paths at scale 2. Windows covers Vulkan and both JavaScript paths at scale 1. | V08 needs comparable CPU accounting, Windows Wasm and tighter visual parity. V04 extends platform coverage. |
 | Data workspace | **Data** provides a keyed 10,000-record virtual table with team filtering, ID lookup, inline editing, and row semantics. V05 adds local save, restore, and retry. Chrome and macOS CPU passed save and restore. Chrome also passed quota failure and retry. | V05 owns filter scheduling and multi-instance conflicts. V08 owns the matching reference and key-to-presentation trials. |
 | Live telemetry | **Live telemetry** runs the local 20 Hz feed with a four-channel chart, bounded history, and query, pan, pause, and stop controls. | V05 extends delivery to higher rates. V06 verifies real transport. V08 runs the matched throughput and presentation trials. |
 | Open the workspace | **Engine** starts from a fixed scene and runs from source in native and web builds. | V09 instruments presentation of the first usable frame and runs the cold and warm comparisons. |
@@ -132,6 +131,54 @@ On the M3 MacBook Air with macOS 27.0.1 (26A434), Rust 1.90.0, and Chrome 158.0.
 | JavaScript Canvas 2D | 0.50 | 0.50 | | |
 
 After the clip change, preparation p95 was 0.76 ms native and 1.70 ms in Wasm. Canvas 2D still leads this CPU workload. The reproduction commands and raw results are in the ignored `.rustx/validation/rp010-bench/` directory, with this pass in the `clip-before` and `clip-after` logs and JSON files. GPU comparisons, presentation cadence, input-to-visible latency, and Windows and Linux GPU validation remain open.
+
+### Windows CPU comparison
+
+On 2026-12-15, a temporary build of `0ee6fec` used Rust 1.90.0 release and headless Chrome 158.0.8127.108 with GPU acceleration disabled on a Core i7-12700K running Windows on the Balanced power plan. The reconstructed 2,000-rectangle test used the grid and viewport above, horizontal camera offset `4 × (frame % 12)`, and a 4-pixel shift on IDs 501–516 on odd frames in the second half. All 60 full-buffer RGBA hashes matched in each of five alternating-order trials. Each path timed 120 frames per trial after warm-up.
+
+| CPU path | Median (ms) | Pooled p95 (ms) | Trial p95 range (ms) |
+| --- | ---: | ---: | ---: |
+| Native RustX | 1.80 | 2.30 | 1.91–4.05 |
+| JavaScript Canvas 2D | 0.40 | 0.60 | 0.50–0.90 |
+
+Native timing includes scene changes, engine preparation and CPU drawing. JavaScript used color batches and a one-pixel readback. A separate windowless native Engine replay at 960 × 760, scale 1, measured 400 drag updates over 100 fresh mounts. Pointer dispatch through CPU drawing took 4.74 ms median and 5.80 ms p95. Object 12 reached (684, 16) on every replay. The full demo still needs matching browser trials on Windows. Neither test measures display latency, GPU performance or startup.
+
+**Native renderer rewrite.** The Windows software host now prepares layout and hit testing without encoding a Vello scene. Opaque pixel-aligned rectangles with square corners and no mask use clipped row fills. Dense spatial queries can scan in paint order. Both backends borrow layout descendants during synchronization. GPU encoding sends rounded rectangles directly to Vello and reuses the destination scene at scale 1.
+
+The final comparison rotated the original release, the rewrite, Chrome and a separate Vello preparation probe over five rounds on the same machine. Each path timed 600 grid frames. All 60 full-buffer hashes agreed across paths in each round. The original build was remeasured alongside the rewrite, so its timing differs from the initial run above.
+
+| Workload and path | Median (ms) | Pooled p95 (ms) | Trial p95 range (ms) |
+| --- | ---: | ---: | ---: |
+| Grid · original native CPU | 1.803 | 1.963 | 1.952–1.976 |
+| Grid · rewritten native CPU | 0.216 | 0.252 | 0.229–0.292 |
+| Grid · JavaScript Canvas 2D | 0.40 | 0.60 | 0.50–0.60 |
+| Engine drag · original native CPU | 4.750 | 5.426 | 5.297–5.494 |
+| Engine drag · rewritten native CPU | 3.576 | 3.990 | 3.792–4.112 |
+
+Native grid p95 was 42% of JavaScript p95. Four of five paired rounds met the half-time target. The drag replay used the same 100 fresh mounts per build and 400 moves as above. The initial board and four moves produced identical framebuffer hashes across native builds during each warm-up. In the separate scale 1 probe, drag input through Vello scene preparation fell from 2.250 to 1.345 ms p95. This excludes GPU submission and presentation.
+
+The Windows Engine release completed two CPU and two GPU smoke frames. Workspace tests passed 68 unit checks and one documentation check with the loopback test ignored. Full Engine JavaScript comparisons, sustained presentation and input latency on Windows remain open.
+
+### V08 Windows scene comparison
+
+On 2026-12-15 the optimized Engine showed 398 of 400 scheduled drag positions. Pooled p95 latency improved by 9% over the previous native build. JavaScript WebGPU had the lowest pooled p95 and Canvas 2D the lowest median. Trial ranges overlap. The native latency target was 18.39 ms, 7.00 ms below the recorded 25.39 ms. Sustained throughput was not measured.
+
+| Implementation | Median / pooled p95 to desktop (ms) | Trial p95 range (ms) | Positions seen / sent | Skipped refreshes / adjacent measured intervals |
+| --- | ---: | ---: | ---: | ---: |
+| Native Vulkan before input changes | 17.80 / 27.89 | 25.70–28.93 | 400/400 | 0/300 |
+| Native Vulkan after input changes | 16.81 / 25.39 | 23.12–26.11 | 398/400 | 2/298 |
+| JavaScript Canvas 2D | 14.49 / 35.44 | 22.39–37.39 | 381/400 | 7/277 |
+| JavaScript WebGPU | 15.35 / 24.52 | 22.80–37.69 | 389/400 | 0/289 |
+
+**Setup.** Windows 10 22H2 build 19045.6466, Balanced power, Core i7-12700K, Intel UHD 770, driver 101.7088, 1920 × 1080 at 60 Hz. Both Rust 1.90 release builds used Vulkan AutoVsync. Both came from the working tree based on `0ee6fec` with the renderer rewrite above. The second also included the event and accessibility changes below. Headed Chrome 158.0.8127.108 reported Intel gen-12lp and a non-fallback WebGPU adapter. Canvas 2D used default acceleration settings. Hardware rasterization of individual Canvas calls was not verified.
+
+Five rounds rotated the starting implementation. Each trial used one warm-up and 20 fresh mounts with a 10,000-shape scene, 960 × 760 client area, scale 1, and an 856 × 320 board at (52, 440). Only the four moves of object 12 were timed. The apps checked lookup, drag, keyboard edit, pan, zoom, palette reset and focus restoration. The JavaScript references used positioned HTML controls with grid culling and either a reused rounded path or instanced WebGPU rectangles. They implement the timed interaction and a subset of the surrounding app. RustX ran the Engine route, Rust layout and text, and native accessibility projection. The harness and logs stayed outside the checkout.
+
+**Clock and validation.** A controller timestamped each move with QueryPerformanceCounter before forwarding it through the same local pipe and WebSocket relay. Native used a winit event-loop wake and Rust pointer dispatch. Chrome dispatched a synthetic pointer event and drew directly in the handler. The endpoint was the first DXGI Desktop Duplication LastPresentTime with the matching shape edges in an 84 × 66 board patch. This includes relay and compositor time and excludes physical mouse and panel latency. The final pixel at (75, 60) was `#f2ab70` in all 400 timed drags. Separate validation found zero wrong colors in 5,664 interior samples per path across the initial and four moved positions in a complete replay. Edges, full-window pixels and other controls still need parity checks.
+
+One WebGPU trial lost the board signal and one native trial lost the signal and failed the final selection check. Both were repeated in full. Unobserved positions are excluded from latency. Skips count extra refresh intervals between consecutive matched steps, rounded to the nearest refresh. Missing positions can reflect coalescing or observer gaps. Median sender spacing was 16.67 ms on all paths, with some scheduling stalls. Excluding drags with a spacing error above 1 ms or accumulated capture frames gave p95 values of 27.97, 25.39, 35.89 and 24.52 ms respectively in table order.
+
+**Native work.** Dispatch now clones only the target's ancestry, resolves coordinates on demand and checks modal confinement against live mounts. The host submits graphics before projecting accessibility and shares the activation snapshot until a client requests a copy. Pointer handling p95 fell from 2.30 to 1.02 ms. Summed elapsed time for handling and redraw, including submission and accessibility, fell from 8.86 to 8.48 ms p95. The first move still cost 9.18 ms p95 versus 5.17 ms for later moves. Chrome handler p95 was 0.60 ms for Canvas 2D and 0.90 ms for WebGPU, excluding deferred work. These are different timing boundaries. Browser and native GPU execution, comparable total CPU work, human assistive-technology checks and a Windows Wasm replay remain open.
 
 ### V08 M3 scene comparison
 

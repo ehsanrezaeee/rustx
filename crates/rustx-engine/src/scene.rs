@@ -178,6 +178,63 @@ impl SceneEngine {
         }
         own
     }
+    fn begin_frame(&mut self) {
+        self.painted = 0;
+        self.drawing_visible = 0;
+        self.reused = 0;
+        self.hits.clear();
+        self.grid.clear();
+    }
+
+    pub(crate) fn update_hits(&mut self, root: &BoxNode, viewport: Rect) {
+        self.begin_frame();
+        self.cache.clear();
+        self.index_hits(root, viewport, &mut Vec::new());
+    }
+
+    fn index_hits(&mut self, b: &BoxNode, viewport: Rect, clips: &mut Vec<RoundedRect>) {
+        let visible = Self::visible(b, viewport);
+        if !visible && b.node.style.clip {
+            return;
+        }
+        let shape = RoundedRect::from_rect(b.rect, f64::from(b.node.style.radius));
+        if visible && b.node.interactive {
+            self.add_hit(b, viewport, shape, clips);
+        }
+        if b.node.style.clip {
+            clips.push(shape);
+        }
+        let viewport = b.clip_bounds(viewport);
+        for child in &b.children {
+            self.index_hits(child, viewport, clips);
+        }
+        if b.node.style.clip {
+            clips.pop();
+        }
+    }
+
+    fn visible(b: &BoxNode, viewport: Rect) -> bool {
+        let extent = b.node.style.shadow.map_or(0., |v| {
+            f64::from(v.blur * 2.5 + v.offset.0.abs() + v.offset.1.abs())
+        });
+        b.rect.inflate(extent, extent).intersect(viewport).area() > 0.
+    }
+
+    fn add_hit(&mut self, b: &BoxNode, viewport: Rect, shape: RoundedRect, clips: &[RoundedRect]) {
+        let i = self.hits.len();
+        self.hits.push(Hit {
+            id: b.node.id,
+            shape,
+            clips: clips.to_vec(),
+        });
+        let bounds = b.rect.intersect(viewport);
+        for x in (bounds.x0 / 128.).floor() as i32..=(bounds.x1 / 128.).floor() as i32 {
+            for y in (bounds.y0 / 128.).floor() as i32..=(bounds.y1 / 128.).floor() as i32 {
+                self.grid.entry((x, y)).or_default().push(i)
+            }
+        }
+    }
+
     pub fn build(
         &mut self,
         root: &BoxNode,
@@ -186,12 +243,21 @@ impl SceneEngine {
         viewport: Rect,
         focus: Option<NodeId>,
     ) -> Scene {
-        self.painted = 0;
-        self.drawing_visible = 0;
-        self.reused = 0;
-        self.hits.clear();
-        self.grid.clear();
         let mut scene = Scene::new();
+        self.build_into(&mut scene, root, text, world, viewport, focus);
+        scene
+    }
+
+    pub(crate) fn build_into(
+        &mut self,
+        scene: &mut Scene,
+        root: &BoxNode,
+        text: &mut TextEngine,
+        world: &mut Option<World>,
+        viewport: Rect,
+        focus: Option<NodeId>,
+    ) {
+        self.begin_frame();
         let mut seen = HashSet::new();
         self.walk(
             root,
@@ -199,7 +265,7 @@ impl SceneEngine {
             world,
             viewport,
             &mut vec![],
-            &mut scene,
+            scene,
             &mut seen,
             focus,
         );
@@ -207,7 +273,6 @@ impl SceneEngine {
         if self.cache.len() > 4096 || self.cache_bytes() > 16 * 1024 * 1024 {
             self.cache.clear();
         }
-        scene
     }
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -223,10 +288,7 @@ impl SceneEngine {
     ) {
         seen.insert(b.node.id);
         let s = &b.node.style;
-        let extent = s.shadow.map_or(0., |v| {
-            f64::from(v.blur * 2.5 + v.offset.0.abs() + v.offset.1.abs())
-        });
-        let visible = b.rect.inflate(extent, extent).intersect(viewport).area() > 0.;
+        let visible = Self::visible(b, viewport);
         if !visible && s.clip {
             return;
         }
@@ -274,18 +336,7 @@ impl SceneEngine {
                 scene.fill(Fill::NonZero, Affine::IDENTITY, color(ink), None, &rect);
             }
             if b.node.interactive {
-                let i = self.hits.len();
-                self.hits.push(Hit {
-                    id: b.node.id,
-                    shape,
-                    clips: clips.clone(),
-                });
-                let bounds = b.rect.intersect(viewport);
-                for x in (bounds.x0 / 128.).floor() as i32..=(bounds.x1 / 128.).floor() as i32 {
-                    for y in (bounds.y0 / 128.).floor() as i32..=(bounds.y1 / 128.).floor() as i32 {
-                        self.grid.entry((x, y)).or_default().push(i)
-                    }
-                }
+                self.add_hit(b, viewport, shape, clips);
             }
             if focus == Some(b.node.id) {
                 scene.push_layer(Mix::Clip, 1., Affine::IDENTITY, &shape);
@@ -320,13 +371,21 @@ impl SceneEngine {
                 self.drawing_visible += ids.len();
                 for id in ids {
                     let item = drawing.shape(id);
-                    let (path, transform) =
-                        crate::drawing::geometry(item, camera, (b.rect.x0, b.rect.y0));
+                    let transform =
+                        crate::drawing::canvas_transform(item, camera, (b.rect.x0, b.rect.y0));
                     match &item.primitive {
-                        rustx_core::drawing::Primitive::Rect { .. } => {
-                            scene.fill(Fill::NonZero, transform, color(item.fill), None, &path)
+                        rustx_core::drawing::Primitive::Rect { radius } => {
+                            let rect = RoundedRect::new(
+                                0.,
+                                0.,
+                                item.bounds.width(),
+                                item.bounds.height(),
+                                *radius,
+                            );
+                            scene.fill(Fill::NonZero, transform, color(item.fill), None, &rect)
                         }
                         rustx_core::drawing::Primitive::Path { stroke, .. } => {
+                            let path = crate::drawing::shape_path(item);
                             scene.fill(Fill::NonZero, transform, color(item.fill), None, &path);
                             if let Some((width, c)) = stroke {
                                 scene.stroke(
@@ -365,11 +424,7 @@ impl SceneEngine {
             }
             scene.pop_layer();
         }
-        let viewport = if s.clip {
-            viewport.intersect(b.rect)
-        } else {
-            viewport
-        };
+        let viewport = b.clip_bounds(viewport);
         for c in &b.children {
             self.walk(c, text, world, viewport, clips, scene, seen, focus);
         }
