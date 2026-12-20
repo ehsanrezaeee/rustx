@@ -26,6 +26,58 @@ fn direct_label(node: &Node) -> Option<&str> {
 }
 
 impl LiveRegions {
+    pub(super) fn has_tracked(&self) -> bool {
+        !self.messages.is_empty()
+    }
+
+    pub(super) fn update_node(
+        &mut self,
+        id: NodeId,
+        node: &mut Node,
+        inherited: Live,
+        depth: usize,
+        resolve_label: impl Fn(NodeId) -> Option<String>,
+    ) {
+        let live = node.live().unwrap_or(inherited);
+        if live == Live::Off {
+            self.messages.remove(&id);
+            return;
+        }
+        let text = direct_label(node).map(Cow::Borrowed).or_else(|| {
+            let labels = node
+                .labelled_by()
+                .iter()
+                .filter_map(|&target| resolve_label(target))
+                .collect::<Vec<_>>();
+            (!labels.is_empty()).then(|| Cow::Owned(labels.join(" ")))
+        });
+        let mut effective = live;
+        if let Some(text) = text {
+            let message = self.messages.entry(id).or_insert_with(|| Message {
+                text: text.as_ref().to_owned(),
+                priority: live,
+                depth,
+                suspended: false,
+                muted: false,
+            });
+            let unchanged = message.text == text.as_ref();
+            message.muted =
+                unchanged && message.priority == live && (message.suspended || message.muted);
+            message.suspended = false;
+            message.depth = depth;
+            if !unchanged {
+                message.text = text.into_owned();
+            }
+            message.priority = live;
+            if message.muted {
+                effective = Live::Off;
+            }
+        } else {
+            self.messages.remove(&id);
+        }
+        node.set_live(effective);
+    }
+
     pub(super) fn update(&mut self, update: &mut TreeUpdate, depth: usize) {
         if self.messages.is_empty()
             && !update

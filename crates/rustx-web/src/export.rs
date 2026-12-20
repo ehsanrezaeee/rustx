@@ -249,6 +249,10 @@ macro_rules! export_app {
                 })
             }
             #[wasm_bindgen]
+            pub fn semantics_sync() -> String {
+                APP.with(|a| a.borrow_mut().as_mut().unwrap().semantics_sync())
+            }
+            #[wasm_bindgen]
             pub fn activate(id: f64) {
                 let Some(id) = $crate::host_id(id) else {
                     return;

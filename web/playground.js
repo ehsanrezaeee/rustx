@@ -7,7 +7,8 @@ export function install(app, config, schedule) {
     nodeId;
   function sync(inspection) {
     if (disposed) return;
-    const node = inspection.nodes.find((n) => n.id === 'playground-surface');
+    const node =
+      inspection.playground ?? inspection.nodes?.find((n) => n.id === 'playground-surface');
     const value = node?.text || '';
     let valid = false;
     try {

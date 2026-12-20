@@ -116,6 +116,14 @@ fn nested_focus_scroll(
     }
     None
 }
+#[derive(Clone, Debug, Default)]
+pub struct FrameDelta {
+    pub sequence: u64,
+    pub full: bool,
+    pub changed_nodes: Vec<NodeId>,
+    pub changed_rects: Vec<NodeId>,
+}
+
 pub struct Engine {
     pub diagnostics: diagnostics::Diagnostics,
     pub runtime: Runtime,
@@ -130,6 +138,7 @@ pub struct Engine {
     scale: f64,
     dirty: bool,
     focus: Option<NodeId>,
+    last_frame_focus: Option<NodeId>,
     focus_changed: bool,
     pressed: Option<NodeId>,
     hovered: Option<NodeId>,
@@ -151,6 +160,7 @@ pub struct Engine {
     preferred_caret_x: Option<(NodeId, f64, usize)>,
     editor_revision: Option<(NodeId, u64)>,
     theme: rustx_core::Signal<rustx_core::Theme>,
+    last_frame: FrameDelta,
 }
 impl Engine {
     pub fn new(root: impl Fn(rustx_core::Scope) -> View + 'static) -> Self {
@@ -178,6 +188,7 @@ impl Engine {
             scale: 1.,
             dirty: true,
             focus: None,
+            last_frame_focus: None,
             focus_changed: false,
             pressed: None,
             hovered: None,
@@ -198,7 +209,11 @@ impl Engine {
             text_drag: None,
             preferred_caret_x: None,
             editor_revision: None,
+            last_frame: FrameDelta::default(),
         }
+    }
+    pub fn frame_delta(&self) -> &FrameDelta {
+        &self.last_frame
     }
     pub fn canvas_event(&mut self, id: NodeId, event: rustx_core::drawing::CanvasEvent) -> bool {
         self.runtime.canvas(id, event)
@@ -673,7 +688,14 @@ impl Engine {
         } else {
             0.
         };
+        let prev_modal = self.modal;
+        let prev_scale = self.scale;
+        let prev_scroll = self.applied_scroll;
         self.layout.diagnostics = self.diagnostics.enabled;
+        let mut changed_nodes = std::mem::take(&mut self.last_frame.changed_nodes);
+        let mut changed_rects = std::mem::take(&mut self.last_frame.changed_rects);
+        changed_nodes.clear();
+        changed_rects.clear();
         // Content-only commits preserve ancestry, focusability and modal state.
         let incremental = updates.is_some_and(|updates| {
             self.layout.update_content(
@@ -681,7 +703,10 @@ impl Engine {
                 &updates,
                 &self.runtime,
                 self.size,
+                self.applied_scroll,
                 &mut self.text,
+                &mut changed_nodes,
+                &mut changed_rects,
             )
         });
         if !layout_changed {
@@ -721,7 +746,7 @@ impl Engine {
                         .compute_owned(snapshot.unwrap(), width, height, &mut self.text),
                 );
         }
-        if layout_changed && (!incremental || self.layout.changed != 0) {
+        if layout_changed && !incremental {
             self.applied_scroll = 0.;
         }
         let reveal_focus = std::mem::take(&mut self.focus_changed);
@@ -756,6 +781,8 @@ impl Engine {
             && self.scale == scale
             && (!gpu || self.gpu_scene_ready)
         {
+            self.last_frame.changed_nodes = changed_nodes;
+            self.last_frame.changed_rects = changed_rects;
             return false;
         }
         let laid_out = if self.diagnostics.enabled {
@@ -781,50 +808,60 @@ impl Engine {
                 self.scroll = (self.scroll + delta).clamp(0., max_scroll);
             }
         }
-        root.scroll_translate(Vec2::new(0., self.applied_scroll - self.scroll));
-        root.position_overlays(width as f64, height);
+        let scroll_delta = self.applied_scroll - self.scroll;
+        if scroll_delta != 0. {
+            root.scroll_translate(Vec2::new(0., scroll_delta));
+        }
+        let has_overlays = root.children.iter().any(|layer| layer.node.control.overlay);
+        if has_overlays {
+            root.position_overlays(width as f64, height);
+        }
         self.applied_scroll = self.scroll;
-        fn viewports(
-            boxes: &mut BoxNode,
-            text: &mut TextEngine,
-            runtime: &Runtime,
-            focus: Option<NodeId>,
-            revision: &mut Option<(NodeId, u64)>,
-        ) {
-            if let Some(state) = &mut boxes.node.editing {
-                if let Some(editor) = runtime.editor(boxes.node.id) {
-                    let s = &boxes.node.style;
-                    let shaped = text.shape_editing(
-                        &boxes.node.text,
-                        (boxes.rect.width() as f32 - s.padding_horizontal()).max(1.),
-                        s,
-                    );
-                    let height = (boxes.rect.height() as f32 - s.padding_vertical()).max(1.);
-                    let changed = focus == Some(boxes.node.id)
-                        && *revision != Some((boxes.node.id, state.revision));
-                    let caret = changed.then(|| {
-                        let c =
-                            crate::editing::caret_rect(&shaped, state.selection.focus, s.font_size);
-                        (c.y0 as f32, c.y1 as f32)
-                    });
-                    state.scroll_y =
-                        editor.viewport((shaped.height - height).max(0.), caret, height);
-                    if focus == Some(boxes.node.id) {
-                        *revision = Some((boxes.node.id, state.revision));
+        let focus_moved = self.last_frame_focus != self.focus;
+        self.last_frame_focus = self.focus;
+        if !incremental || self.layout.changed != 0 || reveal_focus || focus_moved {
+            for path in self.layout.editor_paths() {
+                let mut target = &mut *root;
+                let mut valid = true;
+                for &slot in path {
+                    if let Some(child) = target.children.get_mut(slot) {
+                        target = child;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                if let Some(state) = &mut target.node.editing {
+                    if let Some(editor) = self.runtime.editor(target.node.id) {
+                        let s = &target.node.style;
+                        let shaped = self.text.shape_editing(
+                            &target.node.text,
+                            (target.rect.width() as f32 - s.padding_horizontal()).max(1.),
+                            s,
+                        );
+                        let height = (target.rect.height() as f32 - s.padding_vertical()).max(1.);
+                        let changed = self.focus == Some(target.node.id)
+                            && self.editor_revision != Some((target.node.id, state.revision));
+                        let caret = changed.then(|| {
+                            let c = crate::editing::caret_rect(
+                                &shaped,
+                                state.selection.focus,
+                                s.font_size,
+                            );
+                            (c.y0 as f32, c.y1 as f32)
+                        });
+                        state.scroll_y =
+                            editor.viewport((shaped.height - height).max(0.), caret, height);
+                        if self.focus == Some(target.node.id) {
+                            self.editor_revision = Some((target.node.id, state.revision));
+                        }
                     }
                 }
             }
-            for child in &mut boxes.children {
-                viewports(child, text, runtime, focus, revision);
-            }
         }
-        viewports(
-            root,
-            &mut self.text,
-            &self.runtime,
-            self.focus,
-            &mut self.editor_revision,
-        );
         let viewport = Rect::new(0., 0., f64::from(width), height);
         self.scene.reset();
         self.gpu_scene_ready = gpu;
@@ -859,31 +896,31 @@ impl Engine {
         }
         // Notify once per actual committed offset change. A cancelled wheel or
         // a scroll request clamped at a boundary produces no Scroll event.
-        fn collect_scroll(b: &BoxNode, offsets: &mut std::collections::HashMap<NodeId, f64>) {
-            if let Some(offset) = b
-                .node
-                .control
-                .scroll_offset
-                .filter(|offset| offset.is_finite())
-            {
-                offsets.insert(b.node.id, offset);
+        let mut changes = Vec::new();
+        if !incremental {
+            fn collect_scroll(b: &BoxNode, offsets: &mut std::collections::HashMap<NodeId, f64>) {
+                if let Some(offset) = b
+                    .node
+                    .control
+                    .scroll_offset
+                    .filter(|offset| offset.is_finite())
+                {
+                    offsets.insert(b.node.id, offset);
+                }
+                for child in &b.children {
+                    collect_scroll(child, offsets);
+                }
             }
-            for child in &b.children {
-                collect_scroll(child, offsets);
-            }
-        }
-        let mut offsets = std::collections::HashMap::new();
-        collect_scroll(self.boxes.as_ref().unwrap(), &mut offsets);
-        let mut changes = offsets
-            .iter()
-            .filter_map(|(id, offset)| {
+            let mut offsets = std::collections::HashMap::new();
+            collect_scroll(self.boxes.as_ref().unwrap(), &mut offsets);
+            changes.extend(offsets.iter().filter_map(|(id, offset)| {
                 self.scroll_positions
                     .get(id)
                     .filter(|old| **old != *offset)
                     .map(|old| (*id, *offset - *old))
-            })
-            .collect::<Vec<_>>();
-        self.scroll_positions = offsets;
+            }));
+            self.scroll_positions = offsets;
+        }
         if self.scroll != self.committed_scroll {
             changes.push((self.host_root(), self.scroll - self.committed_scroll));
             self.committed_scroll = self.scroll;
@@ -893,6 +930,15 @@ impl Engine {
             event.delta_y = delta;
             self.runtime.dispatch(id, event);
         }
+        self.last_frame.sequence = self.last_frame.sequence.wrapping_add(1);
+        self.last_frame.full = (layout_changed && !incremental)
+            || prev_modal != self.modal
+            || prev_scale != scale
+            || prev_scroll != self.scroll
+            || has_overlays
+            || reveal_focus;
+        self.last_frame.changed_nodes = changed_nodes;
+        self.last_frame.changed_rects = changed_rects;
         if self.diagnostics.enabled {
             self.diagnostics.frame(
                 committed - started,

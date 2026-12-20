@@ -172,6 +172,81 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn scene_workspace_incremental_projection_matches_full_tree() {
+        use std::collections::HashMap;
+        let (app, path, _) = scene_drag_fixture();
+        let mut engine = app.into_engine();
+        let mut projector = rustx_engine::accessibility::AccessibilityProjector::new();
+        engine.pointer_down(path[0]);
+        engine.frame(960., 760., 1.);
+        let initial = projector.update(&engine, 1.);
+        assert!(initial.tree.is_some());
+        for point in &path[1..] {
+            engine.pointer_move(*point);
+            assert!(engine.frame(960., 760., 1.));
+            let delta = projector.update(&engine, 1.);
+            assert!(
+                delta.tree.is_none(),
+                "drag move should project incrementally"
+            );
+            assert!(
+                delta.nodes.len() <= 2,
+                "expected minimal delta, got {} nodes",
+                delta.nodes.len()
+            );
+            let retained = projector.retained_tree().unwrap();
+            let full = rustx_engine::accessibility::project(&engine, 1.);
+            assert_eq!(retained.focus, full.focus);
+            let a: HashMap<_, _> = retained.nodes.into_iter().collect();
+            let b: HashMap<_, _> = full.nodes.into_iter().collect();
+            assert_eq!(a.len(), b.len());
+            for (id, expected) in b {
+                let actual = a.get(&id).unwrap_or_else(|| panic!("missing {id:?}"));
+                assert_eq!(actual.role(), expected.role(), "{id:?}");
+                assert_eq!(actual.label(), expected.label(), "{id:?}");
+                assert_eq!(actual.value(), expected.value(), "{id:?}");
+                assert_eq!(actual.description(), expected.description(), "{id:?}");
+                assert_eq!(actual.bounds(), expected.bounds(), "{id:?}");
+                assert_eq!(actual.children(), expected.children(), "{id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scene_workspace_web_sync_emits_incremental_drag_updates() {
+        let (app, path, _) = scene_drag_fixture();
+        let mut web = rustx_web::WebApp::new(app.into_engine(), HttpClient::default());
+        web.engine.pointer_down(path[0]);
+        assert!(web.engine.frame(960., 760., 1.));
+        let full = web.semantics_sync();
+        let legacy = web.inspect().len()
+            + serde_json::to_string(&web.engine.runtime.semantics())
+                .unwrap()
+                .len();
+        assert!(
+            full.len() * 2 < legacy,
+            "full compact sync ({}) should be less than half of legacy inspect+semantics ({})",
+            full.len(),
+            legacy
+        );
+        for point in &path[1..] {
+            web.engine.pointer_move(*point);
+            assert!(web.engine.frame(960., 760., 1.));
+            let raw = web.semantics_sync();
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(json["incremental"], true);
+            let nodes = json["nodes"].as_array().unwrap();
+            assert_eq!(
+                nodes.len(),
+                1,
+                "expected only board-picked to update: {raw}"
+            );
+            assert_eq!(nodes[0]["app_id"], "board-picked");
+        }
+    }
+
     #[test]
     #[ignore = "release timing probe, excludes GPU execution and presentation"]
     fn scene_workspace_drag_cost() {
@@ -185,6 +260,97 @@ mod tests {
         drag_cost(|engine| {
             std::hint::black_box(rustx_engine::accessibility::project(engine, 1.));
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "release timing probe including incremental AccessKit projection, excludes platform delivery"]
+    fn scene_workspace_incremental_projection_cost() {
+        let mut first = Vec::new();
+        let mut later = Vec::new();
+        for trial in 0..=50 {
+            let (app, path, _) = scene_drag_fixture();
+            let mut engine = app.into_engine();
+            let mut projector = rustx_engine::accessibility::AccessibilityProjector::new();
+            engine.pointer_down(path[0]);
+            engine.frame(960., 760., 1.);
+            std::hint::black_box(projector.update(&engine, 1.));
+            for (step, point) in path[1..].iter().enumerate() {
+                let start = std::time::Instant::now();
+                engine.pointer_move(*point);
+                assert!(engine.frame(960., 760., 1.));
+                std::hint::black_box(projector.update(&engine, 1.));
+                let elapsed = start.elapsed();
+                if trial != 0 {
+                    if step == 0 {
+                        first.push(elapsed)
+                    } else {
+                        later.push(elapsed)
+                    }
+                }
+            }
+            engine.pointer_up(path[4]);
+            let boxes = engine.boxes.as_ref().unwrap();
+            assert_eq!(
+                boxes.find("board-picked").unwrap().node.text_content(),
+                "Selected object: 12 · x 684, y 16"
+            );
+        }
+        for (name, mut samples) in [("first", first), ("later", later)] {
+            samples.sort_unstable();
+            eprintln!(
+                "{name} n={} median={:?} p95={:?}",
+                samples.len(),
+                samples[samples.len() / 2],
+                samples[(samples.len() * 95).div_ceil(100) - 1]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing probe comparing legacy web inspect+semantics vs incremental semantics_sync"]
+    fn scene_workspace_web_sync_cost() {
+        let mut legacy_bytes = 0usize;
+        let mut sync_bytes = 0usize;
+        let mut legacy_times = Vec::new();
+        let mut sync_times = Vec::new();
+        for trial in 0..=50 {
+            let (app, path, _) = scene_drag_fixture();
+            let mut web = rustx_web::WebApp::new(app.into_engine(), HttpClient::default());
+            web.engine.pointer_down(path[0]);
+            web.engine.frame(960., 760., 1.);
+            std::hint::black_box(web.semantics_sync());
+            for point in &path[1..] {
+                web.engine.pointer_move(*point);
+                assert!(web.engine.frame(960., 760., 1.));
+                let t0 = std::time::Instant::now();
+                let a = web.inspect();
+                let b = serde_json::to_string(&web.engine.runtime.semantics()).unwrap();
+                let legacy_elapsed = t0.elapsed();
+                let t1 = std::time::Instant::now();
+                let c = web.semantics_sync();
+                let sync_elapsed = t1.elapsed();
+                std::hint::black_box((&a, &b, &c));
+                if trial != 0 {
+                    legacy_bytes = a.len() + b.len();
+                    sync_bytes = c.len();
+                    legacy_times.push(legacy_elapsed);
+                    sync_times.push(sync_elapsed);
+                }
+            }
+        }
+        for (name, mut samples, bytes) in [
+            ("legacy inspect+semantics", legacy_times, legacy_bytes),
+            ("incremental semantics_sync", sync_times, sync_bytes),
+        ] {
+            samples.sort_unstable();
+            eprintln!(
+                "{name} n={} bytes={bytes} median={:?} p95={:?}",
+                samples.len(),
+                samples[samples.len() / 2],
+                samples[(samples.len() * 95).div_ceil(100) - 1]
+            );
+        }
     }
 
     fn drag_cost(project: impl Fn(&rustx_engine::Engine)) {
@@ -748,6 +914,10 @@ mod browser {
         APP.with(|a| {
             serde_json::to_string(&a.borrow().as_ref().unwrap().engine.runtime.semantics()).unwrap()
         })
+    }
+    #[wasm_bindgen]
+    pub fn semantics_sync() -> String {
+        APP.with(|a| a.borrow_mut().as_mut().unwrap().semantics_sync())
     }
     #[wasm_bindgen]
     pub fn activate(id: f64) {

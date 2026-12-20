@@ -174,6 +174,9 @@ impl LayoutEngine {
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
+    pub(crate) fn editor_paths(&self) -> &[Vec<usize>] {
+        &self.editor_paths
+    }
     fn sync(
         &mut self,
         node: &Snapshot,
@@ -525,10 +528,15 @@ impl LayoutEngine {
         updates: &[LeafUpdate],
         runtime: &Runtime,
         viewport: (f32, f32),
+        scroll: f64,
         text: &mut TextEngine,
+        changed_nodes: &mut Vec<NodeId>,
+        changed_rects: &mut Vec<NodeId>,
     ) -> bool {
         self.changed = 0;
         self.measurements.clear();
+        changed_nodes.clear();
+        changed_rects.clear();
         // Check shared editors even when the change came from another branch.
         for path in &self.editor_paths {
             let mut b = &*root;
@@ -555,9 +563,17 @@ impl LayoutEngine {
             };
             let mut suffix = path.as_slice();
             let mut b = &mut *root;
+            if !changed_nodes.contains(&update.id) {
+                changed_nodes.push(update.id);
+            }
             loop {
                 if !update.apply(&mut b.node, suffix) {
                     return false;
+                }
+                if matches!(b.node.kind, Kind::Text | Kind::Button | Kind::Input)
+                    && !changed_nodes.contains(&b.node.id)
+                {
+                    changed_nodes.push(b.node.id);
                 }
                 let entry = self.nodes.get_mut(&b.node.id).unwrap();
                 if let Some(context) = &mut entry.context {
@@ -593,15 +609,33 @@ impl LayoutEngine {
         }
         if self.changed != 0 {
             self.measure(self.nodes[&0].id, viewport.0, viewport.1, text);
-            self.refresh_rects(root, 0., 0.);
+            self.refresh_rects(root, 0., 0., scroll, true, changed_rects);
         }
         true
     }
 
-    fn refresh_rects(&self, b: &mut BoxNode, x: f64, y: f64) {
-        b.rect = self.rect(&b.node, x, y);
+    fn refresh_rects(
+        &self,
+        b: &mut BoxNode,
+        x: f64,
+        y: f64,
+        scroll: f64,
+        scrolled: bool,
+        changed: &mut Vec<NodeId>,
+    ) {
+        let scrolled = scrolled && !b.node.control.overlay;
+        let layout = self.rect(&b.node, x, y);
+        let next = if scrolled && scroll != 0. {
+            layout + Vec2::new(0., -scroll)
+        } else {
+            layout
+        };
+        if b.rect != next {
+            b.rect = next;
+            changed.push(b.node.id);
+        }
         for child in &mut b.children {
-            self.refresh_rects(child, b.rect.x0, b.rect.y0);
+            self.refresh_rects(child, layout.x0, layout.y0, scroll, scrolled, changed);
         }
     }
 

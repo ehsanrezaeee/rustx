@@ -28,6 +28,8 @@ export class SemanticProjection {
     Object.assign(this, { root, app, schedule, pump });
     this.elements = new Map();
     this.listeners = new WeakMap();
+    this.cache = new WeakMap();
+    this.lastOrder = [];
     this.disposed = false;
     this.composing = new Set();
     this.dragPointer = null;
@@ -323,15 +325,223 @@ export class SemanticProjection {
     }
     this.root.append(el);
     this.elements.set(n.id, el);
+    this.cache.set(el, { style: {} });
     return el;
   }
   remove(id, el) {
     if (this.dragPointer?.el === el) this.cancelDrag();
     this.listeners.get(el)?.abort();
     this.listeners.delete(el);
+    this.cache.delete(el);
     this.composing.delete(el);
     el.remove();
     this.elements.delete(id);
+  }
+  applyNode(el, n, g, relation, owns, inert) {
+    const c = n.control || {};
+    let state = this.cache.get(el);
+    if (!state) {
+      state = { style: {} };
+      this.cache.set(el, state);
+    }
+    const attr = (key, value) => {
+      const next = value === null || value === undefined || value === '' ? null : String(value);
+      if (state[key] === next) return;
+      state[key] = next;
+      if (next === null) el.removeAttribute(key);
+      else el.setAttribute(key, next);
+    };
+    const setStyle = (key, value) => {
+      if (state.style[key] === value) return;
+      state.style[key] = value;
+      el.style[key] = value;
+    };
+    const testid = n.app_id || '';
+    if (state.testid !== testid) {
+      state.testid = testid;
+      el.dataset.testid = testid;
+    }
+    const scrollNode = g.scroll_parent ? String(g.scroll_parent) : '';
+    if (state.scrollNode !== scrollNode) {
+      state.scrollNode = scrollNode;
+      el.dataset.scrollNode = scrollNode;
+    }
+    const label = n.label || '';
+    const value = n.value || '';
+    attr('role', n.role === 'text' ? null : n.role);
+    attr('aria-label', label || null);
+    attr('aria-disabled', c.disabled || null);
+    attr('aria-readonly', c.read_only || null);
+    for (const key of ['checked', 'selected', 'expanded', 'modal']) attr(`aria-${key}`, c[key]);
+    attr('aria-describedby', relation ? relation(c.described_by) : c.described_by);
+    attr('aria-labelledby', relation ? relation(c.labelled_by) : c.labelled_by);
+    attr('aria-controls', relation ? relation(c.controls) : c.controls);
+    attr('aria-valuemin', c.min);
+    attr('aria-valuemax', c.max);
+    attr('aria-valuenow', n.role === 'slider' || n.role === 'progressbar' ? value : null);
+    attr('aria-valuetext', c.value_text || (n.role === 'combobox' ? value : null));
+    attr('aria-level', c.level);
+    attr('aria-sort', c.sort);
+    attr('aria-multiline', c.multiline || null);
+    attr('aria-invalid', c.invalid || null);
+    attr('aria-required', c.required || null);
+    attr('aria-live', c.live);
+    attr('aria-rowcount', c.row_count);
+    attr('aria-rowindex', n.role === 'row' ? n.position?.[0] : null);
+    attr('aria-posinset', n.role === 'row' ? null : n.position?.[0]);
+    attr('aria-setsize', n.role === 'row' ? null : n.position?.[1]);
+    if (owns !== undefined) attr('aria-owns', owns?.length ? owns.join(' ') : null);
+    const tabIndex = c.disabled ? -1 : (c.tab_index ?? (n.focusable ? 0 : -1));
+    if (state.tabIndex !== tabIndex) {
+      state.tabIndex = tabIndex;
+      el.tabIndex = tabIndex;
+    }
+    const disabled = !!c.disabled;
+    if ('disabled' in el && state.disabled !== disabled) {
+      state.disabled = disabled;
+      el.disabled = disabled;
+    }
+    const lang = c.lang || '';
+    if (state.lang !== lang) {
+      state.lang = lang;
+      el.lang = lang;
+    }
+    const dir = c.direction || 'auto';
+    if (state.dir !== dir) {
+      state.dir = dir;
+      el.dir = dir;
+    }
+    if (el.tagName === 'A') {
+      const href = c.href || '#';
+      if (state.href !== href) {
+        state.href = href;
+        el.href = href;
+      }
+    }
+    if (this.editable(el)) {
+      if (el.tagName === 'INPUT') {
+        const inputType =
+          c.input_type === 'password' ? 'password' : c.input_type === 'email' ? 'email' : 'text';
+        if (state.inputType !== inputType) {
+          state.inputType = inputType;
+          el.type = inputType;
+        }
+      }
+      const readOnly = !!c.read_only;
+      if (state.readOnly !== readOnly) {
+        state.readOnly = readOnly;
+        el.readOnly = readOnly;
+      }
+      const required = !!c.required;
+      if (state.required !== required) {
+        state.required = required;
+        el.required = required;
+      }
+      if (g.editing && el.scrollTop !== g.editing.scroll_y) el.scrollTop = g.editing.scroll_y;
+      const editValue = c.input_type === 'password' ? this.app.edit_value?.(n.id) || '' : value;
+      if (!this.composing.has(el) && el.value !== editValue) {
+        const a = el.selectionStart,
+          b = el.selectionEnd;
+        el.value = editValue;
+        if (document.activeElement === el && a !== null && el.type !== 'email')
+          el.setSelectionRange(Math.min(a, editValue.length), Math.min(b, editValue.length));
+      }
+      if (
+        !this.composing.has(el) &&
+        document.activeElement === el &&
+        g.editing &&
+        el.type !== 'email'
+      ) {
+        const { anchor_utf16: a, focus_utf16: b } = g.editing;
+        if (el.selectionStart !== Math.min(a, b) || el.selectionEnd !== Math.max(a, b))
+          el.setSelectionRange(Math.min(a, b), Math.max(a, b), a > b ? 'backward' : 'forward');
+      }
+    } else if (state.text !== label) {
+      state.text = label;
+      el.textContent = label;
+    }
+    const [x, y, w, h] = g.rect,
+      [vx, vy, vw, vh] = g.visible_rect;
+    setStyle('position', 'absolute');
+    setStyle('left', `${x}px`);
+    setStyle('top', `${y}px`);
+    setStyle('width', `${Math.max(1, w)}px`);
+    setStyle('height', `${Math.max(1, h)}px`);
+    setStyle('zIndex', String(g.paint_order ?? 0));
+    setStyle(
+      'pointerEvents',
+      n.focusable || n.draggable || c.row_count !== undefined || ['list', 'dialog'].includes(n.role)
+        ? 'auto'
+        : 'none',
+    );
+    setStyle(
+      'clipPath',
+      vw > 0 && vh > 0
+        ? `inset(${Math.max(0, vy - y)}px ${Math.max(0, x + w - vx - vw)}px ${Math.max(0, y + h - vy - vh)}px ${Math.max(0, vx - x)}px)`
+        : 'inset(100%)',
+    );
+    if (inert !== undefined && el.inert !== inert) el.inert = inert;
+  }
+  syncOrder(order) {
+    if (order.length === this.lastOrder.length && order.every((el, i) => el === this.lastOrder[i]))
+      return;
+    const active = order.indexOf(document.activeElement),
+      old = active >= 0 ? [...this.root.children].indexOf(document.activeElement) : -1;
+    const arrange = (items, anchor) => {
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].nextElementSibling !== anchor) this.root.insertBefore(items[i], anchor);
+        anchor = items[i];
+      }
+    };
+    if (active >= 0) {
+      arrange(order.slice(0, active), order[active]);
+      arrange(order.slice(active + 1), null);
+    } else arrange(order, null);
+    this.lastOrder = order;
+    if (active >= 0 && active !== old) {
+      this.app.focus(Number(document.activeElement.dataset.node));
+      this.schedule();
+    }
+  }
+  syncCompact(payload) {
+    if (this.disposed) return;
+    if (payload.incremental) {
+      for (const n of payload.nodes) {
+        let el = this.elements.get(n.id);
+        if (el && el.localName !== this.tag(n)) {
+          this.remove(n.id, el);
+          el = null;
+        }
+        if (!el) el = this.create(n);
+        this.applyNode(el, n, n, null, n.owns || null, !!n.inert);
+      }
+      const focused = payload.focused && this.elements.get(payload.focused);
+      if (focused && focused !== document.activeElement && !focused.inert)
+        focused.focus({ preventScroll: true });
+      return;
+    }
+    const seen = new Set(),
+      order = [];
+    for (const n of payload.nodes) {
+      seen.add(n.id);
+      let el = this.elements.get(n.id);
+      if (el && el.localName !== this.tag(n)) {
+        this.remove(n.id, el);
+        el = null;
+      }
+      if (!el) el = this.create(n);
+      this.applyNode(el, n, n, null, n.owns || null, !!n.inert);
+      order.push(el);
+    }
+    for (const [id, el] of this.elements) {
+      if (!seen.has(id)) this.remove(id, el);
+    }
+    this.syncOrder(order);
+    this.modal = payload.modal ? this.elements.get(payload.modal) || null : null;
+    this.flat = [];
+    const focused = payload.focused && this.elements.get(payload.focused);
+    if (focused && focused !== document.activeElement && !focused.inert)
+      focused.focus({ preventScroll: true });
   }
   sync(semantic, inspection) {
     if (this.disposed) return;
@@ -373,91 +583,12 @@ export class SemanticProjection {
         el = null;
       }
       if (!el) el = this.create(n);
-      el.dataset.testid = n.app_id || '';
-      el.dataset.scrollNode = g.scroll_parent || '';
       if (n.owner) {
         const owned = ownership.get(n.owner) || [];
         owned.push(el.id);
         ownership.set(n.owner, owned);
       }
-      const attr = (key, value) => {
-        if (value === null || value === undefined || value === '') el.removeAttribute(key);
-        else el.setAttribute(key, String(value));
-      };
-      attr('role', n.role === 'text' ? null : n.role);
-      attr('aria-label', n.label || null);
-      attr('aria-disabled', c.disabled || null);
-      attr('aria-readonly', c.read_only || null);
-      for (const key of ['checked', 'selected', 'expanded', 'modal']) attr(`aria-${key}`, c[key]);
-      attr('aria-describedby', relation(c.described_by));
-      attr('aria-labelledby', relation(c.labelled_by));
-      attr('aria-controls', relation(c.controls));
-      attr('aria-valuemin', c.min);
-      attr('aria-valuemax', c.max);
-      attr('aria-valuenow', n.role === 'slider' || n.role === 'progressbar' ? n.value : null);
-      attr('aria-valuetext', c.value_text || (n.role === 'combobox' ? n.value : null));
-      attr('aria-level', c.level);
-      attr('aria-sort', c.sort);
-      attr('aria-multiline', c.multiline || null);
-      attr('aria-invalid', c.invalid || null);
-      attr('aria-required', c.required || null);
-      attr('aria-live', c.live);
-      attr('aria-rowcount', c.row_count);
-      attr('aria-rowindex', n.role === 'row' ? n.position?.[0] : null);
-      attr('aria-posinset', n.role === 'row' ? null : n.position?.[0]);
-      attr('aria-setsize', n.role === 'row' ? null : n.position?.[1]);
-      el.tabIndex = c.disabled ? -1 : (c.tab_index ?? (n.focusable ? 0 : -1));
-      if ('disabled' in el) el.disabled = !!c.disabled;
-      el.lang = c.lang || '';
-      el.dir = c.direction || 'auto';
-      if (el.tagName === 'A') el.href = c.href || '#';
-      if (this.editable(el)) {
-        if (el.tagName === 'INPUT')
-          el.type =
-            c.input_type === 'password' ? 'password' : c.input_type === 'email' ? 'email' : 'text';
-        el.readOnly = !!c.read_only;
-        el.required = !!c.required;
-        if (g.editing && el.scrollTop !== g.editing.scroll_y) el.scrollTop = g.editing.scroll_y;
-        const value = c.input_type === 'password' ? this.app.edit_value?.(n.id) || '' : n.value;
-        if (!this.composing.has(el) && el.value !== value) {
-          const a = el.selectionStart,
-            b = el.selectionEnd;
-          el.value = value;
-          if (document.activeElement === el && a !== null && el.type !== 'email')
-            el.setSelectionRange(Math.min(a, value.length), Math.min(b, value.length));
-        }
-        if (
-          !this.composing.has(el) &&
-          document.activeElement === el &&
-          g.editing &&
-          el.type !== 'email'
-        ) {
-          const { anchor_utf16: a, focus_utf16: b } = g.editing;
-          if (el.selectionStart !== Math.min(a, b) || el.selectionEnd !== Math.max(a, b))
-            el.setSelectionRange(Math.min(a, b), Math.max(a, b), a > b ? 'backward' : 'forward');
-        }
-      } else if (el.textContent !== n.label) el.textContent = n.label;
-      const [x, y, w, h] = g.rect,
-        [vx, vy, vw, vh] = g.visible_rect;
-      Object.assign(el.style, {
-        position: 'absolute',
-        left: `${x}px`,
-        top: `${y}px`,
-        width: `${Math.max(1, w)}px`,
-        height: `${Math.max(1, h)}px`,
-        zIndex: String(g.paint_order ?? 0),
-        pointerEvents:
-          n.focusable ||
-          n.draggable ||
-          c.row_count !== undefined ||
-          ['list', 'dialog'].includes(n.role)
-            ? 'auto'
-            : 'none',
-        clipPath:
-          vw > 0 && vh > 0
-            ? `inset(${Math.max(0, vy - y)}px ${Math.max(0, x + w - vx - vw)}px ${Math.max(0, y + h - vy - vh)}px ${Math.max(0, vx - x)}px)`
-            : 'inset(100%)',
-      });
+      this.applyNode(el, n, g, relation);
       if (c.modal) modal = el;
     }
     for (const [id, el] of this.elements) {
@@ -465,27 +596,17 @@ export class SemanticProjection {
         this.remove(id, el);
       } else {
         const owned = ownership.get(id);
-        if (owned?.length) el.setAttribute('aria-owns', owned.join(' '));
-        else el.removeAttribute('aria-owns');
+        const state = this.cache.get(el);
+        const next = owned?.length ? owned.join(' ') : null;
+        if (!state || state['aria-owns'] !== next) {
+          if (state) state['aria-owns'] = next;
+          if (next) el.setAttribute('aria-owns', next);
+          else el.removeAttribute('aria-owns');
+        }
       }
     }
-    const order = inspection.nodes.map((n) => this.elements.get(n.node)).filter(Boolean),
-      active = order.indexOf(document.activeElement),
-      old = [...this.root.children].indexOf(document.activeElement);
-    const arrange = (items, anchor) => {
-      for (let i = items.length - 1; i >= 0; i--) {
-        if (items[i].nextElementSibling !== anchor) this.root.insertBefore(items[i], anchor);
-        anchor = items[i];
-      }
-    };
-    if (active >= 0) {
-      arrange(order.slice(0, active), order[active]);
-      arrange(order.slice(active + 1), null);
-    } else arrange(order, null);
-    if (active >= 0 && active !== old) {
-      this.app.focus(Number(document.activeElement.dataset.node));
-      this.schedule();
-    }
+    const order = inspection.nodes.map((n) => this.elements.get(n.node)).filter(Boolean);
+    this.syncOrder(order);
     this.modal = modal;
     this.flat = flat;
     const allowed = new Set();
@@ -497,7 +618,10 @@ export class SemanticProjection {
       const tree = flat.find((n) => `rustx-${n.id}` === modal.id);
       if (tree) walk(tree);
     }
-    for (const el of this.elements.values()) el.inert = !!modal && !allowed.has(el.dataset.node);
+    for (const el of this.elements.values()) {
+      const inert = !!modal && !allowed.has(el.dataset.node);
+      if (el.inert !== inert) el.inert = inert;
+    }
     // Rust owns dialog focus and restores the correct opener when a layer closes.
     const focused = inspection.focused && this.elements.get(inspection.focused);
     if (focused && focused !== document.activeElement && !focused.inert)
@@ -505,9 +629,9 @@ export class SemanticProjection {
   }
   controls(modal = this.modal) {
     let allowed;
-    if (modal) {
+    if (modal && this.flat?.length) {
       allowed = new Set();
-      const start = this.flat?.find((n) => `rustx-${n.id}` === modal.id);
+      const start = this.flat.find((n) => `rustx-${n.id}` === modal.id);
       const walk = (n) => {
         allowed.add(String(n.id));
         for (const child of n.children || []) walk(child);
@@ -515,7 +639,10 @@ export class SemanticProjection {
       if (start) walk(start);
     }
     return [...this.root.children].filter(
-      (el) => el.tabIndex >= 0 && !el.disabled && (!allowed || allowed.has(el.dataset.node)),
+      (el) =>
+        el.tabIndex >= 0 &&
+        !el.disabled &&
+        (!modal || (allowed ? allowed.has(el.dataset.node) : !el.inert)),
     );
   }
   tab(e) {
@@ -537,6 +664,7 @@ export class SemanticProjection {
     document.removeEventListener('selectionchange', this.onSelection);
     for (const [id, el] of this.elements) this.remove(id, el);
     this.flat = [];
+    this.lastOrder = [];
     this.modal = null;
   }
 }

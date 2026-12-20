@@ -10,8 +10,9 @@ use accesskit::{
     Invalid, Live, Node, NodeId, Rect, Role, TextDirection, TextPosition, TextSelection, Toggled,
     TreeId, TreeInfo, TreeUpdate,
 };
-use rustx_core::{Kind, SemanticNode};
+use rustx_core::{Kind, Snapshot};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{mpsc, Arc, Mutex},
 };
@@ -39,11 +40,49 @@ fn text_lines(value: &str) -> Vec<&str> {
     lines
 }
 
-fn role(node: &SemanticNode) -> Role {
+fn semantic_role(node: &Snapshot) -> &'static str {
+    if node.control.selectable {
+        "textbox"
+    } else {
+        node.role.unwrap_or(match node.kind {
+            Kind::Button => "button",
+            Kind::Input => "textbox",
+            Kind::Text => "text",
+            Kind::Image | Kind::Canvas => "img",
+            _ => "group",
+        })
+    }
+}
+
+fn semantic_label(node: &Snapshot) -> Cow<'_, str> {
+    if let Some(label) = node.label.as_deref() {
+        Cow::Borrowed(label)
+    } else if matches!(node.kind, Kind::Button | Kind::Text) {
+        if node.children.is_empty() {
+            Cow::Borrowed(node.control.value_text.as_deref().unwrap_or(&node.text))
+        } else {
+            Cow::Owned(node.text_content())
+        }
+    } else {
+        Cow::Borrowed(&node.text)
+    }
+}
+
+fn semantic_value(node: &Snapshot) -> &str {
+    if node.control.password() {
+        ""
+    } else if node.kind == Kind::Input || node.control.editable || node.role == Some("slider") {
+        &node.text
+    } else {
+        ""
+    }
+}
+
+fn role(node: &Snapshot, role_name: &str) -> Role {
     if node.control.password() {
         return Role::PasswordInput;
     }
-    match node.role {
+    match role_name {
         "button" => Role::Button,
         "link" => Role::Link,
         "textbox" if node.control.multiline => Role::MultilineTextInput,
@@ -90,55 +129,359 @@ fn role(node: &SemanticNode) -> Role {
     }
 }
 
+fn scaled_rect(rect: vello::kurbo::Rect, scale: f64) -> Rect {
+    Rect {
+        x0: rect.x0 * scale,
+        y0: rect.y0 * scale,
+        x1: rect.x1 * scale,
+        y1: rect.y1 * scale,
+    }
+}
+
 fn bounds(node: &BoxNode, scale: f64, out: &mut HashMap<u64, Rect>) {
-    out.insert(
-        node.node.id,
-        Rect {
-            x0: node.rect.x0 * scale,
-            y0: node.rect.y0 * scale,
-            x1: node.rect.x1 * scale,
-            y1: node.rect.y1 * scale,
-        },
-    );
+    out.insert(node.node.id, scaled_rect(node.rect, scale));
     for child in &node.children {
         bounds(child, scale, out);
     }
 }
 
-/// Convert one committed semantic tree and Rust layout into an atomic AccessKit
-/// update. All geometry is in physical pixels relative to the native client area.
-pub fn project(engine: &Engine, scale: f64) -> TreeUpdate {
-    let semantic = engine.runtime.semantics();
-    fn find_visible(node: &SemanticNode, id: u64) -> Option<&SemanticNode> {
-        if node.control.hidden {
-            return None;
-        }
-        if node.id == id {
-            Some(node)
+fn find_visible_snapshot(node: &Snapshot, id: u64) -> Option<&Snapshot> {
+    if node.control.hidden {
+        return None;
+    }
+    if node.id == id {
+        Some(node)
+    } else {
+        node.children
+            .iter()
+            .find_map(|child| find_visible_snapshot(child, id))
+    }
+}
+
+fn snapshot_at_path<'a>(mut node: &'a Snapshot, path: &[usize]) -> Option<&'a Snapshot> {
+    for &slot in path {
+        node = node.children.get(slot)?;
+    }
+    Some(node)
+}
+
+fn box_at_path<'a>(mut node: &'a BoxNode, path: &[usize]) -> Option<&'a BoxNode> {
+    for &slot in path {
+        node = node.children.get(slot)?;
+    }
+    Some(node)
+}
+
+fn tree_info() -> TreeInfo {
+    let mut tree = TreeInfo::new(ROOT);
+    tree.toolkit_name = Some("RustX".into());
+    tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").into());
+    tree
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_node<'a>(
+    node: &'a Snapshot,
+    engine: &Engine,
+    rect: Option<Rect>,
+    resolve_id: &impl Fn(&str) -> Option<(&'a Snapshot, bool)>,
+    record_dep: &mut impl FnMut(u64),
+    nodes: &mut Vec<(NodeId, Node)>,
+) {
+    let role_name = semantic_role(node);
+    let label = semantic_label(node);
+    let value = semantic_value(node);
+    let mut accessible = Node::new(role(node, role_name));
+    if accessible.role() == Role::Label && !node.control.password() {
+        // AccessKit derives a static text node's platform name from its value.
+        accessible.set_value(label.as_ref().to_owned());
+    }
+    // Password text is never published to platform diagnostics or AT.
+    if !node.control.password() && !value.is_empty() {
+        accessible.set_value(value.to_owned());
+    }
+    if let Some(rect) = rect {
+        accessible.set_bounds(rect);
+    }
+    if node.control.disabled {
+        accessible.set_disabled();
+    }
+    if node.control.read_only {
+        accessible.set_read_only();
+    }
+    if node.control.required {
+        accessible.set_required();
+    }
+    if node.control.invalid {
+        accessible.set_invalid(Invalid::True);
+    }
+    if node.control.modal {
+        accessible.set_modal();
+    }
+    if let Some(selected) = node.control.selected {
+        accessible.set_selected(selected);
+    }
+    if let Some(checked) = node.control.checked {
+        accessible.set_toggled(if checked {
+            Toggled::True
         } else {
-            node.children
-                .iter()
-                .find_map(|child| find_visible(child, id))
+            Toggled::False
+        });
+    }
+    if let Some(expanded) = node.control.expanded {
+        accessible.set_expanded(expanded);
+    }
+    if let Some(level) = node.control.level {
+        accessible.set_level(level.saturating_sub(1) as usize);
+    }
+    if let Some(language) = &node.control.lang {
+        accessible.set_language(language.clone());
+    }
+    if let Some(direction) = node.control.direction.as_deref() {
+        accessible.set_text_direction(if direction == "rtl" {
+            TextDirection::RightToLeft
+        } else {
+            TextDirection::LeftToRight
+        });
+    } else {
+        match node.style.text_direction {
+            rustx_core::TextDirection::Auto => {}
+            rustx_core::TextDirection::LeftToRight => {
+                accessible.set_text_direction(TextDirection::LeftToRight);
+            }
+            rustx_core::TextDirection::RightToLeft => {
+                accessible.set_text_direction(TextDirection::RightToLeft);
+            }
         }
     }
+    if let Some(live) = &node.control.live {
+        accessible.set_live(if live == "assertive" {
+            Live::Assertive
+        } else if live == "polite" {
+            Live::Polite
+        } else {
+            Live::Off
+        });
+    }
+    if let Some(min) = node.control.min {
+        accessible.set_min_numeric_value(min);
+    }
+    if let Some(max) = node.control.max {
+        accessible.set_max_numeric_value(max);
+    }
+    if let Some(step) = node.control.step {
+        accessible.set_numeric_value_step(step);
+    }
+    let value_now = node.control.value_now.or_else(|| {
+        matches!(role_name, "slider" | "progressbar").then(|| {
+            node.text
+                .trim_end_matches('%')
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+        })?
+    });
+    if let Some(value_now) = value_now {
+        accessible.set_numeric_value(value_now);
+    }
+    if let Some(url) = &node.control.href {
+        accessible.set_url(url.clone());
+    }
+    if let Some(app_id) = &node.app_id {
+        accessible.set_author_id(app_id.clone());
+        accessible.set_html_id(app_id.clone());
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut label_outside_content = false;
+    let mut descriptions: Vec<String> = Vec::new();
+    for (relation, relation_value) in [
+        (0, &node.control.labelled_by),
+        (1, &node.control.described_by),
+        (2, &node.control.controls),
+    ] {
+        if let Some(relation_value) = relation_value {
+            for (target, projected) in relation_value
+                .split_whitespace()
+                .filter_map(resolve_id)
+                .filter(|(target, _)| target.id != node.id)
+            {
+                let id = NodeId(target.id);
+                match relation {
+                    0 => {
+                        record_dep(target.id);
+                        if projected {
+                            accessible.push_labelled_by(id);
+                        }
+                        let target_label = semantic_label(target);
+                        let trimmed = target_label.trim();
+                        if !trimmed.is_empty() {
+                            labels.push(trimmed.to_owned());
+                            label_outside_content |= !projected;
+                        }
+                    }
+                    1 => {
+                        record_dep(target.id);
+                        if projected {
+                            accessible.push_described_by(id);
+                        }
+                        let target_role = semantic_role(target);
+                        if !target.control.editable
+                            && !target.control.password()
+                            && !matches!(target_role, "textbox" | "combobox")
+                        {
+                            let target_label = semantic_label(target);
+                            let trimmed = target_label.trim();
+                            if !trimmed.is_empty() {
+                                descriptions.push(trimmed.to_owned());
+                            }
+                        }
+                    }
+                    _ if projected => accessible.push_controlled(id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if accessible.role() != Role::Label {
+        // Preserve referenced text even if the active dialog hides its
+        // source. AccessKit gives a direct label precedence over relations.
+        if label_outside_content {
+            accessible.set_label(labels.join(" "));
+        } else if labels.is_empty() && !label.is_empty() {
+            accessible.set_label(label.into_owned());
+        }
+    }
+    // The native description is read independently of the relation IDs.
+    if !descriptions.is_empty() {
+        accessible.set_description(descriptions.join(" "));
+    }
+    if let Some((position, _)) = node.position {
+        let index = position.saturating_sub(1);
+        if role_name == "row" {
+            accessible.set_row_index(index);
+        } else {
+            accessible.set_position_in_set(index);
+        }
+    }
+    if let Some(count) = node.control.row_count {
+        accessible.set_row_count(count);
+    }
+    if let Some(total) = node
+        .children
+        .iter()
+        .filter_map(|c| c.position.map(|(_, total)| total))
+        .max()
+    {
+        accessible.set_size_of_set(total);
+    }
+    if !node.control.disabled {
+        if node.focusable() {
+            accessible.add_action(Action::Focus);
+            accessible.add_action(Action::ScrollIntoView);
+        }
+        if matches!(
+            role_name,
+            "button" | "link" | "checkbox" | "switch" | "radio" | "tab" | "menuitem" | "option"
+        ) {
+            accessible.add_action(Action::Click);
+        }
+        if matches!(role_name, "textbox" | "combobox" | "slider") && !node.control.read_only {
+            accessible.add_action(Action::SetValue);
+        }
+        if role_name == "slider" {
+            accessible.add_action(Action::Increment);
+            accessible.add_action(Action::Decrement);
+        }
+        if node.control.expanded.is_some() {
+            accessible.add_action(Action::Expand);
+            accessible.add_action(Action::Collapse);
+        }
+    }
+    let mut children = node
+        .children
+        .iter()
+        .filter(|c| !c.control.hidden)
+        .map(|c| NodeId(c.id))
+        .collect::<Vec<_>>();
+    if let Some(editor) = engine
+        .runtime
+        .editor(node.id)
+        .filter(|editor| !editor.is_password())
+    {
+        let value = editor.value();
+        let lines = text_lines(&value);
+        // Stable synthetic IDs reserve ten bits for line identities. Very
+        // long documents keep ValuePattern without claiming TextPattern.
+        if lines.len() <= 1024
+            && lines
+                .iter()
+                .all(|line| line.graphemes(true).all(|g| g.len() <= u8::MAX as usize))
+        {
+            let mut offset = 0;
+            let selection = editor.selection();
+            let mut anchor = None;
+            let mut focus = None;
+            for (index, line) in lines.iter().enumerate() {
+                let run_id = text_id(node.id, index);
+                let mut run = Node::new(Role::TextRun);
+                run.set_value(line.to_string());
+                run.set_character_lengths(
+                    line.graphemes(true)
+                        .map(|g| g.len() as u8)
+                        .collect::<Vec<_>>(),
+                );
+                let position = |byte: usize| TextPosition {
+                    node: run_id,
+                    character_index: line[..byte - offset].graphemes(true).count(),
+                };
+                let within = |byte: usize| {
+                    byte >= offset
+                        && (byte < offset + line.len()
+                            || index + 1 == lines.len() && byte == offset + line.len())
+                };
+                if anchor.is_none() && within(selection.anchor) {
+                    anchor = Some(position(selection.anchor));
+                }
+                if focus.is_none() && within(selection.focus) {
+                    focus = Some(position(selection.focus));
+                }
+                offset += line.len();
+                children.push(run_id);
+                nodes.push((run_id, run));
+            }
+            if let (Some(anchor), Some(focus)) = (anchor, focus) {
+                accessible.set_text_selection(TextSelection { anchor, focus });
+            }
+            if !node.control.disabled {
+                accessible.add_action(Action::SetTextSelection);
+                if !node.control.read_only {
+                    accessible.add_action(Action::ReplaceSelectedText);
+                }
+            }
+        }
+    }
+    accessible.set_children(children);
+    nodes.push((NodeId(node.id), accessible));
+}
+
+/// Convert one committed snapshot and Rust layout into an atomic AccessKit
+/// update. All geometry is in physical pixels relative to the native client area.
+pub fn project(engine: &Engine, scale: f64) -> TreeUpdate {
+    let snapshot = engine.runtime.shared_snapshot();
     // The same modal that owns keyboard focus owns native accessibility
     // navigation. Its coordinates remain relative to the window.
     let content = engine
         .modal
-        .and_then(|id| find_visible(&semantic, id))
-        .unwrap_or(&semantic);
-    let mut rects = HashMap::new();
+        .and_then(|id| find_visible_snapshot(&snapshot, id))
+        .unwrap_or(&snapshot);
+    let capacity = engine.layout.node_count();
+    let mut rects = HashMap::with_capacity(capacity);
     if let Some(boxes) = &engine.boxes {
         bounds(boxes, scale, &mut rects);
     }
     let mut ids = HashMap::new();
-    type SemanticIds<'a> = HashMap<&'a str, (&'a SemanticNode, bool)>;
-    fn index<'a>(
-        node: &'a SemanticNode,
-        content_id: u64,
-        projected: bool,
-        ids: &mut SemanticIds<'a>,
-    ) {
+    type SnapshotIds<'a> = HashMap<&'a str, (&'a Snapshot, bool)>;
+    fn index<'a>(node: &'a Snapshot, content_id: u64, projected: bool, ids: &mut SnapshotIds<'a>) {
         if node.control.hidden {
             return;
         }
@@ -150,288 +493,434 @@ pub fn project(engine: &Engine, scale: f64) -> TreeUpdate {
             index(child, content_id, projected, ids);
         }
     }
-    index(&semantic, content.id, false, &mut ids);
-    let mut nodes = vec![];
-    fn walk(
-        node: &SemanticNode,
+    index(&snapshot, content.id, false, &mut ids);
+    let mut nodes = Vec::with_capacity(capacity + 1);
+    let wanted_focus = engine.focused_node();
+    let mut focus_valid = false;
+    fn walk<'a>(
+        node: &'a Snapshot,
         engine: &Engine,
         rects: &HashMap<u64, Rect>,
-        ids: &SemanticIds<'_>,
+        ids: &SnapshotIds<'a>,
+        wanted_focus: Option<u64>,
+        focus_valid: &mut bool,
         nodes: &mut Vec<(NodeId, Node)>,
     ) {
         if node.control.hidden {
             return;
         }
-        let mut accessible = Node::new(role(node));
-        if accessible.role() == Role::Label && !node.control.password() {
-            // AccessKit derives a static text node's platform name from its value.
-            accessible.set_value(node.label.clone());
+        if wanted_focus == Some(node.id) {
+            *focus_valid = true;
         }
-        // Password text is never published to platform diagnostics or AT.
-        if !node.control.password() && !node.value.is_empty() {
-            accessible.set_value(node.value.clone());
-        }
-        if let Some(rect) = rects.get(&node.id) {
-            accessible.set_bounds(*rect);
-        }
-        if node.control.disabled {
-            accessible.set_disabled();
-        }
-        if node.control.read_only {
-            accessible.set_read_only();
-        }
-        if node.control.required {
-            accessible.set_required();
-        }
-        if node.control.invalid {
-            accessible.set_invalid(Invalid::True);
-        }
-        if node.control.modal {
-            accessible.set_modal();
-        }
-        if let Some(selected) = node.control.selected {
-            accessible.set_selected(selected);
-        }
-        if let Some(checked) = node.control.checked {
-            accessible.set_toggled(if checked {
-                Toggled::True
-            } else {
-                Toggled::False
-            });
-        }
-        if let Some(expanded) = node.control.expanded {
-            accessible.set_expanded(expanded);
-        }
-        if let Some(level) = node.control.level {
-            accessible.set_level(level.saturating_sub(1) as usize);
-        }
-        if let Some(language) = &node.control.lang {
-            accessible.set_language(language.clone());
-        }
-        if let Some(direction) = &node.control.direction {
-            accessible.set_text_direction(if direction == "rtl" {
-                TextDirection::RightToLeft
-            } else {
-                TextDirection::LeftToRight
-            });
-        }
-        if let Some(live) = &node.control.live {
-            accessible.set_live(if live == "assertive" {
-                Live::Assertive
-            } else if live == "polite" {
-                Live::Polite
-            } else {
-                Live::Off
-            });
-        }
-        if let Some(min) = node.control.min {
-            accessible.set_min_numeric_value(min);
-        }
-        if let Some(max) = node.control.max {
-            accessible.set_max_numeric_value(max);
-        }
-        if let Some(step) = node.control.step {
-            accessible.set_numeric_value_step(step);
-        }
-        if let Some(value) = node.control.value_now {
-            accessible.set_numeric_value(value);
-        }
-        if let Some(url) = &node.control.href {
-            accessible.set_url(url.clone());
-        }
-        if let Some(app_id) = &node.app_id {
-            accessible.set_author_id(app_id.clone());
-            accessible.set_html_id(app_id.clone());
-        }
-        let mut labels = Vec::new();
-        let mut label_outside_content = false;
-        let mut descriptions = Vec::new();
-        for (relation, value) in [
-            (0, &node.control.labelled_by),
-            (1, &node.control.described_by),
-            (2, &node.control.controls),
-        ] {
-            if let Some(value) = value {
-                for &(target, projected) in value
-                    .split_whitespace()
-                    .filter_map(|id| ids.get(id))
-                    .filter(|(target, _)| target.id != node.id)
-                {
-                    let id = NodeId(target.id);
-                    let text = target.label.trim();
-                    match relation {
-                        0 => {
-                            if projected {
-                                accessible.push_labelled_by(id);
-                            }
-                            if !text.is_empty() {
-                                labels.push(text);
-                                label_outside_content |= !projected;
-                            }
-                        }
-                        1 => {
-                            if projected {
-                                accessible.push_described_by(id);
-                            }
-                            if !target.control.editable
-                                && !target.control.password()
-                                && !matches!(target.role, "textbox" | "combobox")
-                                && !text.is_empty()
-                            {
-                                descriptions.push(text);
-                            }
-                        }
-                        _ if projected => accessible.push_controlled(id),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if accessible.role() != Role::Label {
-            // Preserve referenced text even if the active dialog hides its
-            // source. AccessKit gives a direct label precedence over relations.
-            if label_outside_content {
-                accessible.set_label(labels.join(" "));
-            } else if labels.is_empty() && !node.label.is_empty() {
-                accessible.set_label(node.label.clone());
-            }
-        }
-        // The native description is read independently of the relation IDs.
-        if !descriptions.is_empty() {
-            accessible.set_description(descriptions.join(" "));
-        }
-        if let Some((position, _)) = node.position {
-            let index = position.saturating_sub(1);
-            if node.role == "row" {
-                accessible.set_row_index(index);
-            } else {
-                accessible.set_position_in_set(index);
-            }
-        }
-        if let Some(count) = node.control.row_count {
-            accessible.set_row_count(count);
-        }
-        if let Some(total) = node
-            .children
-            .iter()
-            .filter_map(|c| c.position.map(|(_, total)| total))
-            .max()
-        {
-            accessible.set_size_of_set(total);
-        }
-        if !node.control.disabled {
-            if node.focusable {
-                accessible.add_action(Action::Focus);
-                accessible.add_action(Action::ScrollIntoView);
-            }
-            if matches!(
-                node.role,
-                "button" | "link" | "checkbox" | "switch" | "radio" | "tab" | "menuitem" | "option"
-            ) {
-                accessible.add_action(Action::Click);
-            }
-            if matches!(node.role, "textbox" | "combobox" | "slider") && !node.control.read_only {
-                accessible.add_action(Action::SetValue);
-            }
-            if node.role == "slider" {
-                accessible.add_action(Action::Increment);
-                accessible.add_action(Action::Decrement);
-            }
-            if node.control.expanded.is_some() {
-                accessible.add_action(Action::Expand);
-                accessible.add_action(Action::Collapse);
-            }
-        }
-        let mut children = node
-            .children
-            .iter()
-            .filter(|c| !c.control.hidden)
-            .map(|c| NodeId(c.id))
-            .collect::<Vec<_>>();
-        if let Some(editor) = engine
-            .runtime
-            .editor(node.id)
-            .filter(|editor| !editor.is_password())
-        {
-            let value = editor.value();
-            let lines = text_lines(&value);
-            // Stable synthetic IDs reserve ten bits for line identities. Very
-            // long documents keep ValuePattern without claiming TextPattern.
-            if lines.len() <= 1024
-                && lines
-                    .iter()
-                    .all(|line| line.graphemes(true).all(|g| g.len() <= u8::MAX as usize))
-            {
-                let mut offset = 0;
-                let selection = editor.selection();
-                let mut anchor = None;
-                let mut focus = None;
-                for (index, line) in lines.iter().enumerate() {
-                    let run_id = text_id(node.id, index);
-                    let mut run = Node::new(Role::TextRun);
-                    run.set_value(line.to_string());
-                    run.set_character_lengths(
-                        line.graphemes(true)
-                            .map(|g| g.len() as u8)
-                            .collect::<Vec<_>>(),
-                    );
-                    let position = |byte: usize| TextPosition {
-                        node: run_id,
-                        character_index: line[..byte - offset].graphemes(true).count(),
-                    };
-                    let within = |byte: usize| {
-                        byte >= offset
-                            && (byte < offset + line.len()
-                                || index + 1 == lines.len() && byte == offset + line.len())
-                    };
-                    if anchor.is_none() && within(selection.anchor) {
-                        anchor = Some(position(selection.anchor));
-                    }
-                    if focus.is_none() && within(selection.focus) {
-                        focus = Some(position(selection.focus));
-                    }
-                    offset += line.len();
-                    children.push(run_id);
-                    nodes.push((run_id, run));
-                }
-                if let (Some(anchor), Some(focus)) = (anchor, focus) {
-                    accessible.set_text_selection(TextSelection { anchor, focus });
-                }
-                if !node.control.disabled {
-                    accessible.add_action(Action::SetTextSelection);
-                    if !node.control.read_only {
-                        accessible.add_action(Action::ReplaceSelectedText);
-                    }
-                }
-            }
-        }
-        accessible.set_children(children);
-        nodes.push((NodeId(node.id), accessible));
+        let resolve = |id: &str| ids.get(id).copied();
+        let mut ignore_dep = |_| {};
+        build_node(
+            node,
+            engine,
+            rects.get(&node.id).copied(),
+            &resolve,
+            &mut ignore_dep,
+            nodes,
+        );
         for child in &node.children {
-            walk(child, engine, rects, ids, nodes);
+            walk(child, engine, rects, ids, wanted_focus, focus_valid, nodes);
         }
     }
-    walk(content, engine, &rects, &ids, &mut nodes);
+    walk(
+        content,
+        engine,
+        &rects,
+        &ids,
+        wanted_focus,
+        &mut focus_valid,
+        &mut nodes,
+    );
     let mut window = Node::new(Role::Window);
     window.set_label("RustX");
     if !content.control.hidden {
         window.set_children(vec![NodeId(content.id)]);
     }
     nodes.push((ROOT, window));
-    let valid: HashSet<_> = nodes.iter().map(|(id, _)| *id).collect();
-    let focus = engine
-        .focused_node()
+    let focus = wanted_focus
+        .filter(|_| focus_valid)
         .map(NodeId)
-        .filter(|id| valid.contains(id))
         .unwrap_or(ROOT);
-    let mut tree = TreeInfo::new(ROOT);
-    tree.toolkit_name = Some("RustX".into());
-    tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").into());
     TreeUpdate {
         nodes,
-        tree: Some(tree),
+        tree: Some(tree_info()),
         tree_id: TreeId::ROOT,
         focus,
+    }
+}
+
+/// Retained AccessKit projector that emits minimal incremental `TreeUpdate`s on
+/// content-only frames while falling back to a full projection on structural,
+/// modal, scroll, or scale changes.
+pub struct AccessibilityProjector {
+    last_sequence: u64,
+    scale: f64,
+    nodes: HashMap<NodeId, Node>,
+    snapshot_paths: HashMap<u64, Vec<usize>>,
+    box_paths: HashMap<u64, Vec<usize>>,
+    app_id_paths: HashMap<String, (Vec<usize>, bool)>,
+    dependents: HashMap<u64, Vec<u64>>,
+    projected_ids: HashSet<u64>,
+    live_inherited: HashMap<u64, Live>,
+    focus: NodeId,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    live_regions: live_regions::LiveRegions,
+}
+
+impl Default for AccessibilityProjector {
+    fn default() -> Self {
+        Self {
+            last_sequence: 0,
+            scale: 0.,
+            nodes: HashMap::new(),
+            snapshot_paths: HashMap::new(),
+            box_paths: HashMap::new(),
+            app_id_paths: HashMap::new(),
+            dependents: HashMap::new(),
+            projected_ids: HashSet::new(),
+            live_inherited: HashMap::new(),
+            focus: ROOT,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            live_regions: live_regions::LiveRegions::default(),
+        }
+    }
+}
+
+impl AccessibilityProjector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Materialize the full retained tree for parity checks or activation.
+    pub fn retained_tree(&self) -> Option<TreeUpdate> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        Some(TreeUpdate {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(id, node)| (*id, node.clone()))
+                .collect(),
+            tree: Some(tree_info()),
+            tree_id: TreeId::ROOT,
+            focus: self.focus,
+        })
+    }
+
+    pub fn update(&mut self, engine: &Engine, scale: f64) -> TreeUpdate {
+        let delta = engine.frame_delta();
+        if !self.nodes.is_empty()
+            && delta.sequence != 0
+            && delta.sequence == self.last_sequence.wrapping_add(1)
+            && !delta.full
+            && self.scale == scale
+        {
+            if let Some(incremental) = self.update_incremental(engine, scale) {
+                return incremental;
+            }
+        }
+        self.update_full(engine, scale)
+    }
+
+    fn update_incremental(&mut self, engine: &Engine, scale: f64) -> Option<TreeUpdate> {
+        let delta = engine.frame_delta();
+        let snapshot = engine.runtime.shared_snapshot();
+        let boxes = engine.boxes.as_ref()?;
+        let mut dirty = Vec::with_capacity(delta.changed_nodes.len() + delta.changed_rects.len());
+        let mut push_dirty = |id: u64| {
+            if self.projected_ids.contains(&id) && !dirty.contains(&id) {
+                dirty.push(id);
+            }
+        };
+        for &id in &delta.changed_nodes {
+            push_dirty(id);
+        }
+        for &id in &delta.changed_nodes {
+            if let Some(deps) = self.dependents.get(&id) {
+                for &dep in deps {
+                    push_dirty(dep);
+                }
+            }
+        }
+        for &id in &delta.changed_rects {
+            push_dirty(id);
+        }
+        let mut updated = Vec::new();
+        let mut scratch = Vec::new();
+        let resolve = |id: &str| {
+            let (path, projected) = self.app_id_paths.get(id)?;
+            Some((snapshot_at_path(&snapshot, path)?, *projected))
+        };
+        for id in dirty {
+            let path = self.snapshot_paths.get(&id)?;
+            let node = snapshot_at_path(&snapshot, path)?;
+            if node.id != id || node.control.hidden {
+                return None;
+            }
+            let rect = self.box_paths.get(&id).and_then(|box_path| {
+                box_at_path(boxes, box_path)
+                    .filter(|b| b.node.id == id)
+                    .map(|b| scaled_rect(b.rect, scale))
+            });
+            scratch.clear();
+            let mut ignore_dep = |_| {};
+            build_node(node, engine, rect, &resolve, &mut ignore_dep, &mut scratch);
+            // If an editor's line count changed unexpectedly, rebuild fully so
+            // removed synthetic TextRun nodes are cleaned up cleanly.
+            if scratch.len() > 1 {
+                let old_runs = self.nodes.get(&NodeId(id)).map_or(0, |old| {
+                    old.children()
+                        .iter()
+                        .filter(|child| text_owner(**child) == Some(id))
+                        .count()
+                });
+                if old_runs + 1 != scratch.len() {
+                    return None;
+                }
+            }
+            for (nid, mut acc) in scratch.drain(..) {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if nid == NodeId(id) {
+                    let inherited = self.live_inherited.get(&id).copied().unwrap_or(Live::Off);
+                    if inherited != Live::Off
+                        || matches!(acc.live(), Some(Live::Polite | Live::Assertive))
+                        || self.live_regions.has_tracked()
+                    {
+                        self.live_regions.update_node(
+                            nid,
+                            &mut acc,
+                            inherited,
+                            engine.modal_openers.len(),
+                            |target_id| {
+                                self.nodes.get(&target_id).and_then(|n| {
+                                    if n.role() == Role::Label {
+                                        n.value().map(str::to_owned)
+                                    } else {
+                                        n.label().map(str::to_owned)
+                                    }
+                                })
+                            },
+                        );
+                    }
+                }
+                if self.nodes.get(&nid) != Some(&acc) {
+                    self.nodes.insert(nid, acc.clone());
+                    updated.push((nid, acc));
+                }
+            }
+        }
+        let focus = engine
+            .focused_node()
+            .map(NodeId)
+            .filter(|id| self.nodes.contains_key(id))
+            .unwrap_or(ROOT);
+        self.focus = focus;
+        self.last_sequence = delta.sequence;
+        Some(TreeUpdate {
+            nodes: updated,
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus,
+        })
+    }
+
+    fn update_full(&mut self, engine: &Engine, scale: f64) -> TreeUpdate {
+        let snapshot = engine.runtime.shared_snapshot();
+        let content = engine
+            .modal
+            .and_then(|id| find_visible_snapshot(&snapshot, id))
+            .unwrap_or(&snapshot);
+        self.snapshot_paths.clear();
+        self.box_paths.clear();
+        self.app_id_paths.clear();
+        self.dependents.clear();
+        self.projected_ids.clear();
+        self.live_inherited.clear();
+        self.nodes.clear();
+
+        let capacity = engine.layout.node_count();
+        let mut rects = HashMap::with_capacity(capacity);
+        if let Some(boxes) = &engine.boxes {
+            fn index_boxes(
+                b: &BoxNode,
+                scale: f64,
+                path: &mut Vec<usize>,
+                rects: &mut HashMap<u64, Rect>,
+                box_paths: &mut HashMap<u64, Vec<usize>>,
+            ) {
+                rects.insert(b.node.id, scaled_rect(b.rect, scale));
+                box_paths.insert(b.node.id, path.clone());
+                for (slot, child) in b.children.iter().enumerate() {
+                    path.push(slot);
+                    index_boxes(child, scale, path, rects, box_paths);
+                    path.pop();
+                }
+            }
+            index_boxes(
+                boxes,
+                scale,
+                &mut Vec::new(),
+                &mut rects,
+                &mut self.box_paths,
+            );
+        }
+
+        type SnapshotIds<'a> = HashMap<&'a str, (&'a Snapshot, bool)>;
+        let mut ids: SnapshotIds<'_> = HashMap::new();
+        fn index_snapshot<'a>(
+            node: &'a Snapshot,
+            content_id: u64,
+            projected: bool,
+            path: &mut Vec<usize>,
+            ids: &mut SnapshotIds<'a>,
+            snapshot_paths: &mut HashMap<u64, Vec<usize>>,
+            app_id_paths: &mut HashMap<String, (Vec<usize>, bool)>,
+            projected_ids: &mut HashSet<u64>,
+        ) {
+            if node.control.hidden {
+                return;
+            }
+            let projected = projected || node.id == content_id;
+            snapshot_paths.insert(node.id, path.clone());
+            if projected {
+                projected_ids.insert(node.id);
+            }
+            if let Some(id) = node.app_id.as_deref() {
+                ids.insert(id, (node, projected));
+                app_id_paths.insert(id.to_owned(), (path.clone(), projected));
+            }
+            for (slot, child) in node.children.iter().enumerate() {
+                path.push(slot);
+                index_snapshot(
+                    child,
+                    content_id,
+                    projected,
+                    path,
+                    ids,
+                    snapshot_paths,
+                    app_id_paths,
+                    projected_ids,
+                );
+                path.pop();
+            }
+        }
+        index_snapshot(
+            &snapshot,
+            content.id,
+            false,
+            &mut Vec::new(),
+            &mut ids,
+            &mut self.snapshot_paths,
+            &mut self.app_id_paths,
+            &mut self.projected_ids,
+        );
+
+        let mut nodes = Vec::with_capacity(capacity + 1);
+        let wanted_focus = engine.focused_node();
+        let mut focus_valid = false;
+        #[allow(clippy::too_many_arguments)]
+        fn walk<'a>(
+            node: &'a Snapshot,
+            engine: &Engine,
+            rects: &HashMap<u64, Rect>,
+            ids: &SnapshotIds<'a>,
+            inherited_live: Live,
+            wanted_focus: Option<u64>,
+            focus_valid: &mut bool,
+            dependents: &mut HashMap<u64, Vec<u64>>,
+            live_inherited: &mut HashMap<u64, Live>,
+            nodes: &mut Vec<(NodeId, Node)>,
+        ) {
+            if node.control.hidden {
+                return;
+            }
+            if wanted_focus == Some(node.id) {
+                *focus_valid = true;
+            }
+            if inherited_live != Live::Off {
+                live_inherited.insert(node.id, inherited_live);
+            }
+            let own_live = match node.control.live.as_deref() {
+                Some("assertive") => Live::Assertive,
+                Some("polite") => Live::Polite,
+                Some(_) => Live::Off,
+                None => inherited_live,
+            };
+            let resolve = |id: &str| ids.get(id).copied();
+            let owner = node.id;
+            let mut record_dep = |target: u64| {
+                let list = dependents.entry(target).or_default();
+                if !list.contains(&owner) {
+                    list.push(owner);
+                }
+            };
+            build_node(
+                node,
+                engine,
+                rects.get(&node.id).copied(),
+                &resolve,
+                &mut record_dep,
+                nodes,
+            );
+            for child in &node.children {
+                walk(
+                    child,
+                    engine,
+                    rects,
+                    ids,
+                    own_live,
+                    wanted_focus,
+                    focus_valid,
+                    dependents,
+                    live_inherited,
+                    nodes,
+                );
+            }
+        }
+        walk(
+            content,
+            engine,
+            &rects,
+            &ids,
+            Live::Off,
+            wanted_focus,
+            &mut focus_valid,
+            &mut self.dependents,
+            &mut self.live_inherited,
+            &mut nodes,
+        );
+        let mut window = Node::new(Role::Window);
+        window.set_label("RustX");
+        if !content.control.hidden {
+            window.set_children(vec![NodeId(content.id)]);
+        }
+        nodes.push((ROOT, window));
+        let focus = wanted_focus
+            .filter(|_| focus_valid)
+            .map(NodeId)
+            .unwrap_or(ROOT);
+        let mut update = TreeUpdate {
+            nodes,
+            tree: Some(tree_info()),
+            tree_id: TreeId::ROOT,
+            focus,
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.live_regions
+            .update(&mut update, engine.modal_openers.len());
+        self.nodes.reserve(update.nodes.len());
+        for (id, node) in &update.nodes {
+            self.nodes.insert(*id, node.clone());
+        }
+        self.scale = scale;
+        self.focus = focus;
+        self.last_sequence = engine.frame_delta().sequence;
+        update
     }
 }
 
@@ -572,7 +1061,53 @@ pub fn dispatch_action(engine: &mut Engine, request: ActionRequest) -> bool {
     }
 }
 
-type LatestTree = Arc<Mutex<Option<Arc<TreeUpdate>>>>;
+struct RetainedTree {
+    ready: bool,
+    nodes: HashMap<NodeId, Node>,
+    focus: NodeId,
+}
+
+impl Default for RetainedTree {
+    fn default() -> Self {
+        Self {
+            ready: false,
+            nodes: HashMap::new(),
+            focus: ROOT,
+        }
+    }
+}
+
+impl RetainedTree {
+    fn apply(&mut self, update: &TreeUpdate) {
+        if update.tree.is_some() {
+            self.nodes.clear();
+            self.nodes.reserve(update.nodes.len());
+            self.ready = true;
+        }
+        for (id, node) in &update.nodes {
+            self.nodes.insert(*id, node.clone());
+        }
+        self.focus = update.focus;
+    }
+
+    fn to_tree_update(&self) -> Option<TreeUpdate> {
+        if !self.ready {
+            return None;
+        }
+        Some(TreeUpdate {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(id, node)| (*id, node.clone()))
+                .collect(),
+            tree: Some(tree_info()),
+            tree_id: TreeId::ROOT,
+            focus: self.focus,
+        })
+    }
+}
+
+type LatestTree = Arc<Mutex<RetainedTree>>;
 
 struct Activation {
     latest: LatestTree,
@@ -581,8 +1116,7 @@ struct Activation {
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         let _ = self.proxy.send_event(());
-        let tree = self.latest.lock().ok()?.clone()?;
-        Some((*tree).clone())
+        self.latest.lock().ok()?.to_tree_update()
     }
 }
 struct Actions {
@@ -606,15 +1140,15 @@ impl DeactivationHandler for Deactivation {
 pub struct NativeAccessibility {
     adapter: accesskit_winit::Adapter,
     latest: LatestTree,
+    projector: AccessibilityProjector,
+    last_sent_focus: NodeId,
     receiver: mpsc::Receiver<ActionRequest>,
     scale: f64,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    live_regions: live_regions::LiveRegions,
 }
 impl NativeAccessibility {
     /// The window must still be invisible, as required by AccessKit/winit.
     pub fn new(events: &ActiveEventLoop, window: &Window, proxy: EventLoopProxy<()>) -> Self {
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(RetainedTree::default()));
         let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_ACTIONS);
         let adapter = accesskit_winit::Adapter::with_direct_handlers(
             events,
@@ -629,10 +1163,10 @@ impl NativeAccessibility {
         Self {
             adapter,
             latest,
+            projector: AccessibilityProjector::new(),
+            last_sent_focus: ROOT,
             receiver,
             scale: window.scale_factor(),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            live_regions: live_regions::LiveRegions::default(),
         }
     }
     pub fn process_event(&mut self, window: &Window, event: &WindowEvent) {
@@ -645,21 +1179,17 @@ impl NativeAccessibility {
         self.update_at_scale(engine, self.scale);
     }
     pub fn update_at_scale(&mut self, engine: &Engine, scale: f64) {
-        let update = project(engine, scale);
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let update = {
-            let mut update = update;
-            self.live_regions
-                .update(&mut update, engine.modal_openers.len());
-            update
-        };
-        // Keep the activation snapshot available without a second full copy
-        // on every frame when no accessibility client is listening.
-        let update = Arc::new(update);
+        let update = self.projector.update(engine, scale);
+        // Keep the activation snapshot current in O(changed) time without a full
+        // copy on every frame when no accessibility client is listening.
         if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some(update.clone());
+            latest.apply(&update);
         }
-        self.adapter.update_if_active(|| (*update).clone());
+        if update.tree.is_some() || !update.nodes.is_empty() || update.focus != self.last_sent_focus
+        {
+            self.last_sent_focus = update.focus;
+            self.adapter.update_if_active(|| update.clone());
+        }
     }
     pub fn dispatch_actions(&mut self, engine: &mut Engine) -> bool {
         let mut changed = false;
@@ -815,5 +1345,139 @@ mod tests {
             native_field(&engine).description(),
             Some("Use your full name.")
         );
+    }
+
+    #[test]
+    fn incremental_projector_matches_full_projection_across_content_relation_and_modal_updates() {
+        let mut engine = Engine::new(|scope| {
+            let status = scope.signal("Ready".to_owned());
+            let help = scope.signal("Initial help".to_owned());
+            let modal = OverlayState::new(&scope);
+            let next_status = status.clone();
+            let next_help = help.clone();
+            let open_modal = modal.clone();
+            ViewNode::widget(Widget::Column).children(vec![
+                ViewNode::widget(Widget::Label)
+                    .id("field-label")
+                    .value("Name"),
+                ViewNode::widget(Widget::TextInput)
+                    .id("field")
+                    .value("Ada")
+                    .labelled_by("field-label")
+                    .described_by("help"),
+                ViewNode::text("").id("help").children(vec![dynamic({
+                    let help = help.clone();
+                    move || ViewNode::text(help.get())
+                })]),
+                ViewNode::text("")
+                    .id("status")
+                    .role("status")
+                    .live("polite")
+                    .children(vec![dynamic({
+                        let status = status.clone();
+                        move || ViewNode::text(status.get())
+                    })]),
+                ViewNode::widget(Widget::Button)
+                    .id("bump-status")
+                    .on_click(move |_| {
+                        let _ = next_status.set("Saved".to_owned());
+                    }),
+                ViewNode::widget(Widget::Button)
+                    .id("bump-help")
+                    .on_click(move |_| {
+                        let _ = next_help.set("Updated help".to_owned());
+                    }),
+                ViewNode::widget(Widget::Button)
+                    .id("open-modal")
+                    .on_click(move |_| open_modal.show()),
+                dialog(
+                    modal,
+                    "Confirm",
+                    ViewNode::widget(Widget::Button).id("modal-ok"),
+                ),
+            ])
+        });
+        let assert_matches = |projector: &AccessibilityProjector, engine: &Engine, scale: f64| {
+            let retained = projector.retained_tree().unwrap();
+            let full = project(engine, scale);
+            assert_eq!(retained.focus, full.focus);
+            let a: HashMap<_, _> = retained.nodes.into_iter().collect();
+            let b: HashMap<_, _> = full.nodes.into_iter().collect();
+            assert_eq!(a.len(), b.len());
+            for (id, expected) in b {
+                let actual = a.get(&id).unwrap_or_else(|| panic!("missing {id:?}"));
+                assert_eq!(actual.role(), expected.role(), "{id:?}");
+                assert_eq!(actual.label(), expected.label(), "{id:?}");
+                assert_eq!(actual.value(), expected.value(), "{id:?}");
+                assert_eq!(actual.description(), expected.description(), "{id:?}");
+                assert_eq!(actual.bounds(), expected.bounds(), "{id:?}");
+                assert_eq!(actual.children(), expected.children(), "{id:?}");
+            }
+        };
+
+        let mut projector = AccessibilityProjector::new();
+        engine.frame(640., 480., 1.);
+        let first = projector.update(&engine, 1.);
+        assert!(first.tree.is_some());
+        assert_matches(&projector, &engine, 1.);
+
+        let bump_help = engine.runtime.snapshot().find("bump-help").unwrap().id;
+        assert!(engine.runtime.click(bump_help, 0., 0.));
+        engine.frame(640., 480., 1.);
+        let inc_help = projector.update(&engine, 1.);
+        assert!(inc_help.tree.is_none());
+        assert!(inc_help.nodes.len() <= 3, "got {}", inc_help.nodes.len());
+        assert_matches(&projector, &engine, 1.);
+
+        let field_id = NodeId(engine.runtime.snapshot().find("field").unwrap().id);
+        let updated_field = inc_help
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == field_id).then_some(node))
+            .expect("dependent control must be included in incremental update");
+        assert_eq!(updated_field.description(), Some("Updated help"));
+
+        let open_modal = engine.runtime.snapshot().find("open-modal").unwrap().id;
+        engine.focus_node(open_modal);
+        assert!(engine.key("Enter", false, false, false, false));
+        engine.frame(640., 480., 1.);
+        let modal_open = projector.update(&engine, 1.);
+        assert!(modal_open.tree.is_some());
+        assert_matches(&projector, &engine, 1.);
+
+        assert!(engine.key("Escape", false, false, false, false));
+        engine.frame(640., 480., 1.);
+        let restored = projector.update(&engine, 1.);
+        assert!(restored.tree.is_some());
+        let status_id = NodeId(engine.runtime.snapshot().find("status").unwrap().id);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let restored_status = restored
+                .nodes
+                .iter()
+                .find_map(|(id, node)| (*id == status_id).then_some(node))
+                .unwrap();
+            assert_eq!(restored_status.live(), Some(Live::Off));
+        }
+
+        let bump_status = engine.runtime.snapshot().find("bump-status").unwrap().id;
+        assert!(engine.runtime.click(bump_status, 0., 0.));
+        engine.frame(640., 480., 1.);
+        let inc_status = projector.update(&engine, 1.);
+        assert!(inc_status.tree.is_none());
+        let updated_status = inc_status
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == status_id).then_some(node))
+            .expect("status update must be emitted incrementally");
+        assert_eq!(updated_status.label(), Some("Saved"));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert_eq!(updated_status.live(), Some(Live::Polite));
+        assert_matches(&projector, &engine, 1.);
+
+        engine.frame(640., 480., 2.);
+        let scaled = projector.update(&engine, 2.);
+        assert!(scaled.tree.is_some());
+        assert_matches(&projector, &engine, 2.);
     }
 }

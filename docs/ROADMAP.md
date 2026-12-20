@@ -30,7 +30,7 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 
 ## Next milestone · Reduce interactive frame cost
 
-The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. [Incremental content updates](#incremental-content-updates) reduced windowless drag preparation time. Next repeat the desktop comparison, separate first and subsequent moves through presentation, and measure sustained update capacity at the same refresh rate. For the [M3 comparison](#v08-m3-scene-comparison), reduce inspection and semantic data rebuilt and sent to the browser on each update. Preserve editing, focus and accessibility behavior. The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
+The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. [Incremental content updates](#incremental-content-updates), [retained snapshots](#retained-snapshots-and-indexed-updates), and [incremental projection and browser sync](#incremental-projection-and-browser-sync) reduced windowless drag preparation, native AccessKit projection, and per-frame browser synchronization payload size. Next rebuild the Wasm bundle and replay live browser focus, editing, drag, and M3/Windows desktop timing (separating first and subsequent moves through presentation and measuring sustained update capacity at the same refresh rate). The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
 
 ## V00 reference workloads
 
@@ -190,6 +190,29 @@ With projection included, every indexed run had lower p95 than every baseline ru
 Read-only consumers share a committed snapshot. When no reader holds it, content commits can patch the same allocation. Older readers retain their original view. Layout indexes its own paths after flattening and overlay placement. Tests cover editor changes and removal, inline labels, z-order, detached overlays, and all four drag positions against full layout. The indexes and cached snapshot consume additional memory. Measure memory, startup, structural changes and sustained desktop latency separately. Semantic projection still builds the full output tree.
 
 The workspace passed 76 tests with three ignored, including the two timing probes run separately above. Rust and contributor formatting checks passed. The release web build `b10236b852fd9cdd21d0c97b703389d125d5e2323f2d1b1e2f8cb2d9d5ab6695` served its manifest and both Wasm URLs over loopback with the expected byte counts. No browser was connected for the interactive replay. Verify focus order and editing in a browser before making browser behavior or speed claims.
+
+### Incremental projection and browser sync
+
+On 2026-12-20 (`Windows 10 build 19045`, `12th Gen Intel Core i7-12700K`, Rust 1.90.0 release, 960 × 760 scale 1), the engine, native accessibility, and browser sync paths were updated as follows:
+
+- `Engine::prepare_frame` tracks a per-frame `FrameDelta` (changed nodes and rects), skips zero-delta scroll translation and `collect_scroll` on incremental content commits, and updates editor viewports through `LayoutEngine::editor_paths`. `SceneEngine::walk` checks cached `PaintKey` entries without cloning `Style` or leaf text on cache hits.
+- `accessibility::project` reads directly from `shared_snapshot()` instead of allocating an intermediate `SemanticNode` tree, and `NativeAccessibility` uses a retained `AccessibilityProjector` that emits minimal incremental `TreeUpdate` patches on content-only frames (including dependent `labelled_by`/`described_by` controls and live-region state) while falling back to full projection on structural, modal, scroll, or scale changes.
+- `WebApp::frame` uses `Engine::cpu_frame` so browser software mode does not encode an unused Vello GPU scene. `WebApp::semantics_sync` replaces per-frame `inspect() + semantics()` calls in `web/host.js` with a compact payload and incremental content patches (returning an empty string on no-op repaints), and `web/semantics.js` diffs DOM attributes, styles, and child order against per-element cached values.
+
+Five quiet release rounds ran `cargo test --release -p rustx-lab --lib --locked scene_workspace -- --ignored --nocapture --test-threads=1` (50 first moves and 150 later moves per round; 200 drag moves per round for web sync). Before these changes, a single baseline run on the same host measured `scene_workspace_drag_cost` at `206.1 / 227.6 µs` (first median / p95) and `167.8 / 189.3 µs` (later), and `scene_workspace_projection_cost` at `351.2 / 390.1 µs` (first) and `313.0 / 423.6 µs` (later).
+
+| Probe | Move / path | Median range across 5 runs | p95 range across 5 runs | Payload / notes |
+| --- | --- | ---: | ---: | --- |
+| `scene_workspace_drag_cost` | First | 199.7–204.0 µs | 226.5–303.3 µs | Pointer dispatch through Vello scene preparation |
+| Same | Later | 162.0–164.7 µs | 173.0–252.6 µs | Same |
+| `scene_workspace_projection_cost` | First | 295.4–306.1 µs | 311.4–364.1 µs | Zero-copy full `accessibility::project` |
+| Same | Later | 255.0–262.3 µs | 277.7–301.4 µs | Same |
+| `scene_workspace_incremental_projection_cost` | First | 232.3–237.4 µs | 254.7–383.6 µs | Retained `AccessibilityProjector` incremental path |
+| Same | Later | 179.0–182.8 µs | 193.4–215.7 µs | Adds ~15–19 µs median over drag-only preparation |
+| `scene_workspace_web_sync_cost` | Legacy `inspect() + semantics()` | 1.431–1.461 ms | 1.591–1.673 ms | 237,108 bytes per drag move |
+| Same | Incremental `semantics_sync()` | 4.1–4.7 µs | 6.2–7.8 µs | 222 bytes per drag move (1 changed node) |
+
+These probes are windowless and exclude platform accessibility delivery, GPU execution, display presentation, and browser DOM execution. The source-built Windows release `rustx-lab` binary passed two CPU frames and two GPU frames with `RUSTX_SMOKE_FRAMES=2` on both `RUSTX_DEMO=engine` and `RUSTX_DEMO=applications`. Workspace checks passed 80 unit tests and one documentation test (with the loopback TCP test and four release timing probes ignored). `cargo fmt --all -- --check`, `npm run format:check`, a fresh `rustx-cli` build, and a Node ESM check of `SemanticProjection.syncCompact` (full sync, incremental update without touching unchanged elements, and modal `inert` tab confinement) passed. Because `wasm32-unknown-unknown` and `wasm-bindgen-cli` were not installed in this environment, the Wasm bundle was not rebuilt or replayed in a live browser; rebuild the Wasm bundle and verify browser focus, editing, drag, and M3/Windows desktop timing before claiming browser speed improvements.
 
 ### V08 Windows scene comparison
 

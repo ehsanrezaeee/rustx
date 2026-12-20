@@ -100,6 +100,14 @@ async function mountHost() {
     schedule();
   }
   function sync() {
+    if (app.semantics_sync) {
+      const raw = app.semantics_sync();
+      if (!raw) return;
+      const payload = JSON.parse(raw);
+      projection.syncCompact(payload);
+      if (preview && (!payload.incremental || payload.playground_changed)) preview.sync(payload);
+      return;
+    }
     const inspection = JSON.parse(app.inspect());
     projection.sync(JSON.parse(app.semantics()), inspection);
     preview?.sync(inspection);

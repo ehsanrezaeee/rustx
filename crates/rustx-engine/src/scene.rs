@@ -1,7 +1,10 @@
 //! Retained per-node Vello fragments and clipping-aware spatial hit testing.
 use crate::{color, layout::BoxNode, text::TextEngine, world::World};
 use rustx_core::{Kind, NodeId, Style};
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 use vello::{
     kurbo::{Affine, Point, Rect, RoundedRect, Shape, Stroke},
     peniko::{Fill, Gradient, Image, Mix},
@@ -10,12 +13,35 @@ use vello::{
 #[derive(PartialEq)]
 struct PaintKey {
     style: Style,
+    editing: bool,
     text: String,
     size: (f64, f64),
     kind: Kind,
     label_inset: f32,
     text_scroll: f32,
     epoch: u64,
+}
+impl PaintKey {
+    fn matches(
+        &self,
+        style: &Style,
+        editing: bool,
+        text: &str,
+        size: (f64, f64),
+        kind: Kind,
+        label_inset: f32,
+        text_scroll: f32,
+        epoch: u64,
+    ) -> bool {
+        self.kind == kind
+            && self.editing == editing
+            && self.epoch == epoch
+            && self.size == size
+            && self.label_inset == label_inset
+            && self.text_scroll == text_scroll
+            && self.text == text
+            && self.style == *style
+    }
 }
 struct Cached {
     key: PaintKey,
@@ -29,6 +55,7 @@ struct Hit {
 #[derive(Default)]
 pub struct SceneEngine {
     cache: HashMap<NodeId, Cached>,
+    seen: HashSet<NodeId>,
     pub(crate) images: HashMap<String, Image>,
     pub(crate) epoch: u64,
     hits: Vec<Hit>,
@@ -148,10 +175,17 @@ impl SceneEngine {
             );
         }
         if matches!(key.kind, Kind::Text | Kind::Button | Kind::Input) {
-            let shaped = text.shape_styled(
+            let mut typography = s.typography.clone();
+            if key.editing {
+                typography.max_lines = None;
+            }
+            let shaped = text.shape_with_typography(
                 &key.text,
+                s.font_size,
                 (rect.width() as f32 - s.padding_horizontal() - key.label_inset).max(1.),
-                s,
+                s.text_align,
+                s.text_direction,
+                &typography,
             );
             TextEngine::paint(
                 &mut own,
@@ -258,7 +292,8 @@ impl SceneEngine {
         focus: Option<NodeId>,
     ) {
         self.begin_frame();
-        let mut seen = HashSet::new();
+        let mut seen = std::mem::take(&mut self.seen);
+        seen.clear();
         self.walk(
             root,
             text,
@@ -270,7 +305,8 @@ impl SceneEngine {
             focus,
         );
         self.cache.retain(|id, _| seen.contains(id));
-        if self.cache.len() > 4096 || self.cache_bytes() > 16 * 1024 * 1024 {
+        self.seen = seen;
+        if self.cache.len() > 4096 || (self.painted > 0 && self.cache_bytes() > 16 * 1024 * 1024) {
             self.cache.clear();
         }
     }
@@ -297,33 +333,51 @@ impl SceneEngine {
             scene.push_layer(Mix::Normal, s.opacity, Affine::IDENTITY, &viewport);
         }
         if visible {
-            let content = if matches!(b.node.kind, Kind::Text | Kind::Button | Kind::Input) {
-                b.node.text_content()
-            } else {
-                b.node.text.clone()
-            };
-            let key = PaintKey {
-                style: {
-                    let mut style = s.clone();
-                    style.typography = TextEngine::node_typography(&b.node);
-                    style
-                },
-                text: content,
-                size: (b.rect.width(), b.rect.height()),
-                kind: b.node.kind,
-                label_inset: crate::controls::label_inset(&b.node),
-                text_scroll: b.node.editing.as_ref().map_or(0., |e| e.scroll_y),
-                epoch: if matches!(b.node.kind, Kind::Text | Kind::Input | Kind::Button) {
-                    text.epoch
-                } else if b.node.kind == Kind::Image {
-                    self.epoch
+            let content: Cow<'_, str> =
+                if matches!(b.node.kind, Kind::Text | Kind::Button | Kind::Input) {
+                    if b.node.children.is_empty() {
+                        Cow::Borrowed(b.node.control.value_text.as_deref().unwrap_or(&b.node.text))
+                    } else {
+                        Cow::Owned(b.node.text_content())
+                    }
                 } else {
-                    0
-                },
+                    Cow::Borrowed(&b.node.text)
+                };
+            let editing = b.node.editing.is_some();
+            let size = (b.rect.width(), b.rect.height());
+            let label_inset = crate::controls::label_inset(&b.node);
+            let text_scroll = b.node.editing.as_ref().map_or(0., |e| e.scroll_y);
+            let epoch = if matches!(b.node.kind, Kind::Text | Kind::Input | Kind::Button) {
+                text.epoch
+            } else if b.node.kind == Kind::Image {
+                self.epoch
+            } else {
+                0
             };
-            if self.cache.get(&b.node.id).is_some_and(|c| c.key == key) {
+            if self.cache.get(&b.node.id).is_some_and(|c| {
+                c.key.matches(
+                    s,
+                    editing,
+                    &content,
+                    size,
+                    b.node.kind,
+                    label_inset,
+                    text_scroll,
+                    epoch,
+                )
+            }) {
                 self.reused += 1;
             } else {
+                let key = PaintKey {
+                    style: s.clone(),
+                    editing,
+                    text: content.into_owned(),
+                    size,
+                    kind: b.node.kind,
+                    label_inset,
+                    text_scroll,
+                    epoch,
+                };
                 let own = self.local_scene(&key, text);
                 self.cache.insert(b.node.id, Cached { key, scene: own });
                 self.painted += 1;
