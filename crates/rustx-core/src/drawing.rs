@@ -270,6 +270,9 @@ impl Cells {
 pub struct CanvasScene {
     id: u64,
     revision: u64,
+    // Only one child can continue a linear history. Other edits of a saved
+    // snapshot start a new history without retaining any ancestor scenes.
+    tip: Arc<AtomicU64>,
     last_changed: Option<usize>,
     streak_start_rev: u64,
     pages: Vec<Arc<Vec<DrawShape>>>,
@@ -347,6 +350,7 @@ impl CanvasScene {
         Ok(Self {
             id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
+            tip: Arc::new(AtomicU64::new(0)),
             last_changed: None,
             streak_start_rev: 0,
             pages,
@@ -358,8 +362,8 @@ impl CanvasScene {
     pub fn identity(&self) -> (u64, u64) {
         (self.id, self.revision)
     }
-    /// If this scene derives from `(scene_id, revision)` via one or more
-    /// translations of a single shape index, return that shape index.
+    /// Return the translated index only within a known linear history.
+    /// A fork conservatively requires a full rebuild.
     pub fn single_changed_since(&self, scene_id: u64, revision: u64) -> Option<usize> {
         (self.id == scene_id && self.revision > revision && revision >= self.streak_start_rev)
             .then_some(self.last_changed)?
@@ -382,11 +386,6 @@ impl CanvasScene {
         }
         let &i = self.by_id.get(&id).ok_or("unknown shape")?;
         let mut next = self.clone();
-        if next.last_changed != Some(i) {
-            next.streak_start_rev = self.revision;
-            next.last_changed = Some(i);
-        }
-        next.revision = self.revision.wrapping_add(1);
         let shape = &mut Arc::make_mut(&mut next.pages[i / PAGE])[i % PAGE];
         let old = Cells::new(shape.paint_bounds()).indexed();
         shape.transform.0[4] += dx;
@@ -417,6 +416,29 @@ impl CanvasScene {
                 Arc::make_mut(&mut next.large).push(i);
             }
         }
+        // The atomic only allocates identities. Geometry stays immutable.
+        if self.revision != u64::MAX
+            && self
+                .tip
+                .compare_exchange(
+                    self.revision,
+                    self.revision + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            next.revision += 1;
+            if next.last_changed != Some(i) {
+                next.streak_start_rev = self.revision;
+            }
+        } else {
+            next.id = NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed);
+            next.revision = 0;
+            next.tip = Arc::new(AtomicU64::new(0));
+            next.streak_start_rev = 0;
+        }
+        next.last_changed = Some(i);
         Ok(next)
     }
     pub fn is_empty(&self) -> bool {
@@ -591,6 +613,16 @@ mod tests {
         assert_eq!(m3.single_changed_since(id, rev1), None);
         let other = CanvasScene::new(shapes).unwrap();
         assert_eq!(other.single_changed_since(id, rev0), None);
+        let fork = base.clone().translate_shape(1, 3., 0.).unwrap();
+        assert_ne!(fork.identity(), m1.identity());
+        let (fork_id, fork_rev) = fork.identity();
+        let later = fork
+            .translate_shape(1, 2., 0.)
+            .unwrap()
+            .translate_shape(1, 1., 0.)
+            .unwrap();
+        assert_eq!(later.single_changed_since(id, rev1), None);
+        assert_eq!(later.single_changed_since(fork_id, fork_rev), Some(0));
     }
 }
 #[derive(Clone, Copy, Debug)]

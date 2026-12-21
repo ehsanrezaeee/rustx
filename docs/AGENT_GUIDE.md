@@ -33,8 +33,8 @@ Apple M3 Metal presentation and Windows Direct3D 12 / Vulkan smoke checks passed
 
 Follow the [prioritized engineering improvements](ROADMAP.md#prioritized-engineering-improvements) for the next slices:
 
-1. Rebuild the Wasm bundle (`scripts/build-web.ps1` / `scripts/build-web.sh`) and replay live browser focus, editing, drag, and M3/Windows desktop presentation timing to verify the new web sync, zero-copy CPU upload, HiDPI encoding, and GPU swapchain latency end-to-end.
-2. Profile the remaining first-move latency spike and measure sustained 60 Hz update capacity on native GPU.
+1. Use the [Windows measurements](ROADMAP.md#windows-drag-and-browser-measurements-after-cache-fixes) as a baseline for interleaved desktop trials. Repeat the browser and native checks on M3 at scale 2.
+2. Run the `scene_workspace_drag_profile` release test for phase timings and retained cache capacity. Measure heavier scenes at 60 Hz to determine maximum load and isolate queue depth from scene preparation.
 3. Advance V05 responsive scheduling (Data filter scheduling and high-rate telemetry coalescing) and V06/V07 native services.
 4. Keep comparable GPU/presentation measurements, Linux GPU validation, and driver-induced loss recovery tracked as open evidence items.
 

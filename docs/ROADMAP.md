@@ -18,24 +18,24 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 | Milestone | State and next work |
 | --- | --- |
 | RP-001 | V00 defines the scene editing, data workspace, telemetry, and startup reference workloads. Engine, Data, and Live telemetry provide the interactive workflows. The first four-way scene comparison is below. Other comparative workloads and real telemetry transport remain open. |
-| RP-005 | [Windows native CPU rendering](#windows-cpu-comparison) beat software Canvas 2D for the 2,000-rectangle grid. The [Windows GPU comparison](#v08-windows-scene-comparison) measures the Engine drag on a shared desktop clock. Full CPU accounting and sustained throughput remain open. |
+| RP-005 | [Windows native CPU rendering](#windows-cpu-comparison) beat software Canvas 2D for the 2,000-rectangle grid. The [Windows GPU comparison](#windows-desktop-presentation) covers latency and sustained 60 Hz input. Full CPU accounting and maximum sustainable load remain open. |
 | RP-002, RP-003, RP-004, and RP-006 | Browser semantics cleanup, context isolation, browser resource accounting, and external-store snapshots have shipped. Real BFCache restoration and broader device checks remain open. |
 | RP-007 | Windows and macOS developer-package startup was verified. The current delivery builds from source and produces no app ZIP. Clean-machine and signed distribution checks remain open if binary distribution resumes. |
 | **RP-008** | Windows Applications passed nested focus reveal, wheel chaining, and dialog restoration on CPU and Direct3D 12 with UI Automation readback. Headless Edge, Debian 12 X11 under Xvfb, and a macOS Apple Silicon form also passed nested focus reveal and dialog restoration. Disabled groups keep their descendants out of the tab order and expose disabled state to host semantics. In-app typed drag-and-drop with a Rust preview passed macOS CPU and Chrome Wasm CPU replays. Physical Linux desktop, native pointer capture across window boundaries, clipboard, files, mixed DPI, multiple windows, and Wayland remain open. |
 | **RP-009** | The macOS Japanese – Romaji checks covered candidate placement, cancel, Japanese commit, and one-step undo. macOS NSAccessibility and Windows UI Automation each verified linked form labels and validation descriptions, modal confinement, and one announcement request per new form message with no duplicate after Escape. Windows and Linux live IME, human screen-reader sessions, and Linux accessibility checks remain open. |
-| **RP-010** | The M3 presented through Metal. Windows passed Direct3D 12 submission checks and a Vulkan Engine replay with DXGI desktop timing. Controlled timeout retries and recovery from intentional wgpu device destruction passed on both platforms. Linux GPU validation, driver-induced loss, sustained throughput and physical input timing remain open. |
+| **RP-010** | The M3 presented through Metal. Windows passed Direct3D 12 submission checks and a Vulkan Engine replay with DXGI desktop timing. Controlled timeout retries and recovery from intentional wgpu device destruction passed on both platforms. Linux GPU validation, driver-induced loss, maximum throughput and physical input timing remain open. |
 | RP-011 | Verify browser input and accessibility on desktop and physical Android/iOS, including Safari and Firefox coverage. |
 
 ## Next milestone · Reduce interactive frame cost
 
-The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. [Incremental content updates](#incremental-content-updates), [retained snapshots](#retained-snapshots-and-indexed-updates), and [incremental projection and browser sync](#incremental-projection-and-browser-sync) reduced windowless drag preparation, native AccessKit projection, and per-frame browser synchronization payload size. Next rebuild the Wasm bundle and replay live browser focus, editing, drag, and M3/Windows desktop timing (separating first and subsequent moves through presentation and measuring sustained update capacity at the same refresh rate). The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
+The [latest Windows measurements](#windows-drag-and-browser-measurements-after-cache-fixes) cover the rebuilt Wasm host, retained memory, first-move costs, desktop latency and sustained 60 Hz input. Chrome CPU frame work fell from 10.38 to 5.89 ms at p95. Native Vulkan showed 399 of 400 scheduled positions but missed the desktop latency target by 6.14 ms. The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
 
 ### Prioritized engineering improvements
 
 | Priority | Area | Concrete change | Status / expected impact |
 | --- | --- | --- | --- |
-| 1 | Live browser Wasm & desktop presentation replays | Rebuild the Wasm bundle (`scripts/build-web.ps1` / `scripts/build-web.sh`) with `semantics_sync()` and the new zero-copy `pixels_ptr()`/`pixels_len()` CPU view, then replay live Edge/Chrome, M3 WebGPU, and Windows DXGI desktop timing. | **Open (verification gate):** validates `237 KB → 222 B` sync, zero-copy browser CPU uploads, `desired_maximum_frame_latency = 1`, direct HiDPI encoding, and split GPU canvas caching end-to-end through display presentation. |
-| 2 | First-move latency & sustained throughput | Profile why the first drag move (`~195–212 µs` windowless, driven by initial split-cache build and desktop warm-up) costs more than subsequent moves (`~109–121 µs`) and measure sustained 60 Hz update capacity on native GPU. | **Open:** narrows the first-move latency spike and verifies sustained throughput for V08 acceptance. |
+| 1 | Desktop presentation | Separate relay, compositor and GPU costs. Repeat the matched comparison on M3 at scale 2 and measure heavier scenes at the same refresh rate. | Windows native p95 was 23.04 ms against a 16.90 ms target. Measure the effect of queue depth separately. |
+| 2 | First move | Compare split-layer construction and pointer dispatch under cold and warm interaction. Check startup, cache capacity and the desktop endpoint after each change. | First scene preparation took 73.7 µs median versus 16.1 µs on later moves. Desktop p95 was similar across moves. |
 | 3 | V05 responsive scheduling & V06/V07 services | Add budgeted/debounced filter scheduling for the 10,000-record Data workspace and update coalescing for 40–160+ Hz telemetry; unify overlapping `HttpClient`/`ServiceClient` contracts (V06) and implement the optional native background worker / loopback Rust HTTP server path (V07). | **Open:** keeps typing and dragging responsive under heavy data/stream load and unlocks pure-Rust desktop backend workflows. |
 | 4 | Platform & assistive-technology gates | Complete Windows/Linux live IME, spoken Narrator and VoiceOver sessions, physical Linux X11/Wayland desktop replays, and Firefox/Safari/mobile browser verification (RP-008, RP-009, RP-011). | **Open:** closes the remaining platform acceptance gates required for V10 release readiness. |
 
@@ -45,7 +45,7 @@ The [reference workload specifications](VISION_IMPLEMENTATION.md#v00--define-the
 
 | Workload | Current demo and evidence | Next required work |
 | --- | --- | --- |
-| Scene editing | **Engine** runs the 10,000-shape workflow. The M3 trials cover Metal, Wasm WebGPU and two JavaScript paths at scale 2. Windows covers Vulkan and both JavaScript paths at scale 1. | V08 needs comparable CPU accounting, Windows Wasm and tighter visual parity. V04 extends platform coverage. |
+| Scene editing | **Engine** runs the 10,000-shape workflow. The M3 trials cover Metal, Wasm WebGPU and two JavaScript paths at scale 2. Windows covers Vulkan and both JavaScript paths at scale 1. | V08 needs comparable CPU accounting, interleaved Wasm desktop trials and tighter visual parity. V04 extends platform coverage. |
 | Data workspace | **Data** provides a keyed 10,000-record virtual table with team filtering, ID lookup, inline editing, and row semantics. V05 adds local save, restore, and retry. Chrome and macOS CPU passed save and restore. Chrome also passed quota failure and retry. | V05 owns filter scheduling and multi-instance conflicts. V08 owns the matching reference and key-to-presentation trials. |
 | Live telemetry | **Live telemetry** runs the local 20 Hz feed with a four-channel chart, bounded history, and query, pan, pause, and stop controls. | V05 extends delivery to higher rates. V06 verifies real transport. V08 runs the matched throughput and presentation trials. |
 | Open the workspace | **Engine** starts from a fixed scene and runs from source in native and web builds. | V09 instruments presentation of the first usable frame and runs the cold and warm comparisons. |
@@ -244,6 +244,65 @@ Five quiet release rounds ran `cargo test --release -p rustx-lab --lib --locked 
 | `scene_workspace_web_sync_cost` | Legacy / Incremental | 1.459–1.499 ms / 4.2–4.5 µs | 1.648–1.852 ms / 6.7–8.3 µs | `237,108 B` vs `222 B` |
 
 The source-built Windows release `rustx-lab` binary passed two CPU frames and two GPU frames (`RUSTX_SMOKE_FRAMES=2`) on both `RUSTX_DEMO=engine` and `RUSTX_DEMO=applications` with `desired_maximum_frame_latency = 1`. Workspace tests passed 83 unit checks and one documentation test (with the loopback TCP check and five timing probes ignored). `cargo fmt --all -- --check`, `npm run format:check`, and a fresh `rustx-cli` build passed. Live browser Wasm replay (including `pixels_ptr`/`pixels_len` upload and `semantics_sync()`), desktop presentation latency timing (DXGI / Metal), and sustained throughput remain open until Wasm tooling and desktop presentation harnesses are run.
+
+### Windows drag and browser measurements after cache fixes
+
+On 2026-12-21 the working tree based on `9a55345` fixed two correctness problems. Editing an older canvas snapshot starts an independent revision history so a sibling edit cannot reuse stale layers. An idle frame leaves the last committed geometry and content changes available to delayed accessibility and web readers. Tests compare forked, restored and repeatedly moved scenes with fresh Vello encodings at scales 1 and 2, including transforms. Web and AccessKit regressions poll an idle frame before reading an update.
+
+The measurements below used Rust 1.90.0 release, Windows 10 build 19045, Balanced power, Core i7-12700K, Intel UHD Graphics 770 (driver 101.7088), a 1920 × 1080 desktop at 60 Hz and a 960 × 760 client at scale 1. Chrome 159.0.8154.110 ran in separate benchmark profiles. The Engine workload has 10,000 objects.
+
+#### Chrome CPU frame breakdown
+
+The release Wasm bundle with devtools enabled was `915d2c14e16c20bc2e72806cb7d142dc58d15bd097540770e0f0db43355fa277`. A temporary host timed the same Wasm CPU renderer with two combinations of host features. The comparison path uses `pixels()` and `inspect() + semantics()` with the current DOM projector. The other path uses a view of Wasm memory and `semantics_sync()`. Five paired rounds alternated the starting path. Each fresh mount warmed up for eight moves and measured 80 updates cycling through the four drag positions, one per animation frame.
+
+| Phase | Copy and full sync median / pooled p95 (ms) | Direct view and incremental sync median / pooled p95 (ms) |
+| --- | ---: | ---: |
+| Wasm frame including rasterization | 4.880 / 5.635 | 4.825 / 5.700 |
+| Pixel access through return from putImageData | 2.045 / 2.255 | 0.115 / 0.170 |
+| Semantic export, JSON decoding and DOM update | 2.610 / 2.870 | 0.070 / 0.090 |
+| Combined frame work | 9.545 / 10.375 | 5.000 / 5.890 |
+
+Combined trial p95 ranges were 10.160–10.665 and 5.540–7.815 ms. All 400 direct uploads used a typed array backed by Wasm memory. The browser may still copy internally. The host counted 237,473–237,480 versus 221–222 UTF-8 bytes after timing. Final Wasm memory capacities were 70,713,344 and 66,387,968 bytes respectively. These are linear memory capacities. The timing starts just before the Wasm frame call and ends after DOM synchronization, excluding input, waiting for animation frames and display presentation.
+
+The CPU trials checked Object ID entry, focus, selection at each move, the final board pixel `#f2ab70`, keyboard editing, palette opening, Escape and focus restoration. An additional 80-move Wasm WebGPU replay passed the same interaction checks without CPU fallback. Pixel readback in this phase used only CPU mode.
+
+#### First move and cache memory
+
+Run `cargo test --release -p rustx-lab --lib --locked scene_workspace -- --ignored --nocapture --test-threads=1`. The uninstrumented windowless probe measured 201.6 / 222.9 µs median / p95 on the first move and 114.1 / 152.5 µs on later moves. With retained AccessKit projection the figures were 229.3 / 245.3 and 128.6 / 150.5 µs.
+
+The separate `scene_workspace_drag_profile` diagnostics run measured 50 first and 150 later moves after one warm-up. First / later medians in µs were 68.4 / 38.2 for pointer dispatch, 6.0 / 4.2 for reactive updates, 57.5 / 54.4 for layout and 73.7 / 16.1 for scene preparation. Diagnostics add overhead. The largest difference was in scene preparation, where the first edit builds the split layers.
+
+A temporary release probe timed just `paint_canvas_drawing`. Building the split layers took 55.2 µs median versus 1.2 µs to reuse them. The canvas encoding buffers grew from 22,560 to 22,992 bytes. A separate control moved the pointer to the drag origin before pointer-down. This moved the hover transition outside the timed interval. First / later pointer dispatch fell from 62.2 / 36.1 µs to 34.6 / 35.2 µs, while canvas work stayed at 55.7 / 1.3 µs. A real user may already be hovering when the drag starts.
+
+One mount cycled through the four positions for 3,600 moves. The retained UI and canvas caches held 53 entries. Counted capacity rose from 87,173 bytes before motion to 87,605 on move one and 87,618 at both 600 and 3,600 moves. Peak capacity was 87,618 bytes. This counts Vello encoding buffers and cached text capacity, excluding map overhead, shared assets, the destination scene, platform trees and GPU memory.
+
+#### Windows desktop presentation
+
+The [earlier Windows protocol](#v08-windows-scene-comparison) supplied the local input relay, JavaScript references and desktop observer. Five rounds rotated the starting path. Each trial warmed up once and measured 20 fresh mounts with four moves at 16.67 ms intervals. QueryPerformanceCounter timestamps precede relay delivery. The endpoint is the first matching DXGI desktop timestamp for the shape edges in an 84 × 66 board patch. Only matched positions contribute latency. The observer counts extra refreshes between adjacent matched positions. Native used Vulkan AutoVsync with requested maximum frame latency 1. Chrome WebGPU reported a non-fallback Intel gen-12lp adapter.
+
+| Path | Median / pooled p95 (ms) | Trial p95 range (ms) | First / later p95 (ms) | Positions seen / sent | Skipped refreshes / adjacent intervals |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Vulkan | 15.71 / 23.04 | 22.07–25.67 | 22.82 / 23.04 | 399/400 | 2/298 |
+| JavaScript Canvas 2D | 13.36 / 22.53 | 19.66–36.86 | 22.53 / 22.73 | 380/400 | 7/278 |
+| JavaScript WebGPU | 13.23 / 34.66 | 20.36–37.88 | 34.66 / 34.75 | 387/400 | 2/286 |
+
+All 100 timed drags per path ended with the expected board pixel and passed the interaction checks. Two trials in round four lost the board signal for multiple mounts, one native and one JavaScript WebGPU. Both were repeated in full. Excluding drags with a sender spacing error over 1 ms or accumulated capture frames gave p95 values of 22.98, 22.53 and 34.66 ms in table order.
+
+The native p95 exceeded the 16.90 ms latency target by 6.14 ms. Trial ranges overlap. The native elapsed time for handling and redraw through accessibility was 2.72 / 4.78 ms median / p95 on the first move and 1.62 / 2.81 ms on later moves. This first-move penalty did not appear at the desktop p95 endpoint. JavaScript measures a narrower event-handler interval and implements a subset of surrounding controls. Comparable total CPU accounting, full visual parity, physical input and panel latency remain open.
+
+A separate five-trial Chrome Wasm WebGPU replay used the same Windows relay, input cadence, mount count and DXGI endpoint. It also checked object lookup, keyboard editing, zoom, palette filtering, reset and focus restoration. All 100 final pixels matched. The observer saw 386/400 moves with two skipped refreshes across 285 adjacent intervals. Median / pooled p95 was 15.18 / 36.52 ms, with trial p95 values from 22.74 to 38.32 ms. These trials ran after the three-way comparison, so the interleaved Wasm comparison remains open.
+
+#### Sustained drag at 60 Hz
+
+Five additional rounds rotated the same three paths. After a four-move warm-up on a separate mount, one continuous drag cycled through the four positions 150 times in ten seconds. The controller sent 600 moves per trial. DXGI counted transitions between distinct recognizable board positions, allowing the last update to settle. The native host logged 2,989 redraws with pending movement. Both JavaScript paths handled all 3,000 events. Every trial passed the final pixel and interaction checks.
+
+| Path | Observed transitions by trial | Total / 3,000 | Observed transitions per second |
+| --- | --- | ---: | ---: |
+| Native Vulkan | 596, 598, 599, 600, 595 | 2,988 | 59.76 |
+| JavaScript Canvas 2D | 596, 598, 596, 598, 595 | 2,983 | 59.66 |
+| JavaScript WebGPU | 591, 598, 598, 595, 246 | 2,628 | 52.56 |
+
+Repeated positions prevent unique per-input latency attribution in the sustained runs. Missing transitions can reflect coalescing, capture gaps or lost board visibility. The fifth JavaScript WebGPU run had only 246 observed transitions despite 600 handlers and a correct final pixel. Its cause is unresolved. A separate repeat showed 591 transitions. The table retains the original run. This fixed-load replay does not establish a maximum sustainable rate or a native throughput advantage.
 
 ### V08 Windows scene comparison
 

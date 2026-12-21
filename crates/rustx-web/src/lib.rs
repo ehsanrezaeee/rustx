@@ -86,6 +86,8 @@ fn semantics_sync_matches_full_semantics_and_emits_incremental_patches() {
     let inc_id = app.engine.runtime.shared_snapshot().find("inc").unwrap().id;
     assert!(app.engine.runtime.click(inc_id, 0., 0.));
     assert!(app.frame(640., 480., 1.));
+    // A consumer may poll for another frame before reading this commit.
+    assert!(!app.frame(640., 480., 1.));
     let patch_raw = app.semantics_sync();
     let patch: serde_json::Value = serde_json::from_str(&patch_raw).unwrap();
     assert_eq!(patch["incremental"], true);

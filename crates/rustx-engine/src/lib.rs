@@ -694,8 +694,6 @@ impl Engine {
         self.layout.diagnostics = self.diagnostics.enabled;
         let mut changed_nodes = std::mem::take(&mut self.last_frame.changed_nodes);
         let mut changed_rects = std::mem::take(&mut self.last_frame.changed_rects);
-        changed_nodes.clear();
-        changed_rects.clear();
         // Content-only commits preserve ancestry, focusability and modal state.
         let incremental = updates.is_some_and(|updates| {
             self.layout.update_content(
@@ -784,6 +782,12 @@ impl Engine {
             self.last_frame.changed_nodes = changed_nodes;
             self.last_frame.changed_rects = changed_rects;
             return false;
+        }
+        // Idle polls must preserve the last committed delta for late readers.
+        // update_content resets both buffers when it starts an incremental frame.
+        if !incremental {
+            changed_nodes.clear();
+            changed_rects.clear();
         }
         let laid_out = if self.diagnostics.enabled {
             diagnostics::now()

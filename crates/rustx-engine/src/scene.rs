@@ -803,6 +803,7 @@ mod tests {
             assert_eq!(a.n_clips, b.n_clips);
             assert_eq!(a.path_data, b.path_data);
             assert_eq!(a.draw_data, b.draw_data);
+            assert_eq!(a.transforms, b.transforms);
             assert!(a.draw_tags == b.draw_tags);
         };
 
@@ -810,8 +811,19 @@ mod tests {
             assert!(engine.frame(320., 200., scale));
             assert_matches(&mut engine, scale);
 
-            // Move shape 2 twice (builds Split cache on move 1, reuses on move 2).
-            for _ in 0..2 {
+            // Two independent edits of the same snapshot must not share layers.
+            let base = scene_sig.get();
+            for (id, dx) in [(2, 6.), (3, 500.)] {
+                let _ = scene_sig.set(std::rc::Rc::new(base.translate_shape(id, dx, 0.).unwrap()));
+                assert!(engine.frame(320., 200., scale));
+                assert_matches(&mut engine, scale);
+            }
+            let _ = scene_sig.set(base);
+            assert!(engine.frame(320., 200., scale));
+            assert_matches(&mut engine, scale);
+
+            // Fork after undo, build split layers and then reuse them.
+            for _ in 0..3 {
                 let next = std::rc::Rc::new(scene_sig.get().translate_shape(2, 6., 4.).unwrap());
                 let _ = scene_sig.set(next);
                 assert!(engine.frame(320., 200., scale));

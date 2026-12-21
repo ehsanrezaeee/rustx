@@ -186,6 +186,7 @@ mod tests {
         for point in &path[1..] {
             engine.pointer_move(*point);
             assert!(engine.frame(960., 760., 1.));
+            assert!(!engine.frame(960., 760., 1.));
             let delta = projector.update(&engine, 1.);
             assert!(
                 delta.tree.is_none(),
@@ -245,6 +246,89 @@ mod tests {
             );
             assert_eq!(nodes[0]["app_id"], "board-picked");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "release diagnostics for drag phases and retained Vello cache capacity"]
+    fn scene_workspace_drag_profile() {
+        use std::time::Instant;
+        let mut samples = [Vec::new(), Vec::new()];
+        for trial in 0..=50 {
+            let (app, path, _) = scene_drag_fixture();
+            let mut engine = app.into_engine();
+            engine.pointer_down(path[0]);
+            engine.frame(960., 760., 1.);
+            engine.diagnostics.enable(true);
+            let mut dispatch = Vec::with_capacity(4);
+            for point in &path[1..] {
+                let start = Instant::now();
+                engine.pointer_move(*point);
+                dispatch.push(start.elapsed().as_secs_f64() * 1e6);
+                assert!(engine.frame(960., 760., 1.));
+            }
+            if trial != 0 {
+                let trace: serde_json::Value =
+                    serde_json::from_str(&engine.diagnostics.json()).unwrap();
+                let frames = trace["frames"].as_array().unwrap();
+                assert_eq!(frames.len(), dispatch.len());
+                for (i, frame) in frames.iter().enumerate() {
+                    let micros = |key: &str| frame[key].as_f64().unwrap() * 1000.;
+                    samples[usize::from(i != 0)].push([
+                        dispatch[i],
+                        micros("reactive_ms"),
+                        micros("layout_ms"),
+                        micros("scene_ms"),
+                    ]);
+                }
+            }
+        }
+        for (name, mut rows) in ["first", "later"].into_iter().zip(samples) {
+            for (i, phase) in ["pointer", "reactive", "layout", "scene"]
+                .iter()
+                .enumerate()
+            {
+                rows.sort_unstable_by(|a, b| a[i].total_cmp(&b[i]));
+                eprintln!(
+                    "{name} {phase} n={} median={:.2}us p95={:.2}us",
+                    rows.len(),
+                    rows[rows.len() / 2][i],
+                    rows[(rows.len() * 95).div_ceil(100) - 1][i]
+                );
+            }
+        }
+
+        // Keep a single mount alive. Sampling the caches is outside the phase timings.
+        let (app, path, _) = scene_drag_fixture();
+        let mut engine = app.into_engine();
+        engine.pointer_down(path[0]);
+        engine.frame(960., 760., 1.);
+        let initial = engine.painter.resource_stats().3;
+        let mut peak = initial;
+        for (i, point) in path[1..].iter().cycle().take(3600).enumerate() {
+            engine.pointer_move(*point);
+            assert!(engine.frame(960., 760., 1.));
+            let (_, _, entries, bytes) = engine.painter.resource_stats();
+            peak = peak.max(bytes);
+            if matches!(i + 1, 1 | 600 | 3600) {
+                eprintln!(
+                    "move={} entries={entries} cache_bytes={bytes} initial={initial} peak={peak}",
+                    i + 1
+                );
+            }
+        }
+        engine.pointer_up(path[4]);
+        assert_eq!(
+            engine
+                .boxes
+                .as_ref()
+                .unwrap()
+                .find("board-picked")
+                .unwrap()
+                .node
+                .text_content(),
+            "Selected object: 12 · x 684, y 16"
+        );
     }
 
     #[test]
