@@ -1,6 +1,12 @@
 //! Portable retained drawing data. Backend geometry is derived from these values.
 use kurbo::{BezPath, Rect, RoundedRect, Shape, Stroke, StrokeOpts};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Bounds {
     pub x0: f64,
@@ -231,6 +237,7 @@ impl DrawShape {
 }
 // The index and unchanged pages are shared by all retained snapshots.
 const PAGE: usize = 64;
+static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 type Cell = (i64, i64);
 type Buckets = HashMap<Cell, Arc<Vec<usize>>>;
 
@@ -261,6 +268,10 @@ impl Cells {
 
 #[derive(Clone, Debug)]
 pub struct CanvasScene {
+    id: u64,
+    revision: u64,
+    last_changed: Option<usize>,
+    streak_start_rev: u64,
     pages: Vec<Arc<Vec<DrawShape>>>,
     by_id: Arc<HashMap<u64, usize>>,
     buckets: Arc<Buckets>,
@@ -334,11 +345,24 @@ impl CanvasScene {
             .map(|_| Arc::new(items.by_ref().take(PAGE).collect()))
             .collect();
         Ok(Self {
+            id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
+            last_changed: None,
+            streak_start_rev: 0,
             pages,
             by_id: Arc::new(by_id),
             buckets: Arc::new(buckets),
             large: Arc::new(large),
         })
+    }
+    pub fn identity(&self) -> (u64, u64) {
+        (self.id, self.revision)
+    }
+    /// If this scene derives from `(scene_id, revision)` via one or more
+    /// translations of a single shape index, return that shape index.
+    pub fn single_changed_since(&self, scene_id: u64, revision: u64) -> Option<usize> {
+        (self.id == scene_id && self.revision > revision && revision >= self.streak_start_rev)
+            .then_some(self.last_changed)?
     }
     pub fn export_json(&self) -> Result<String, serde_json::Error> {
         let shapes = self
@@ -358,6 +382,11 @@ impl CanvasScene {
         }
         let &i = self.by_id.get(&id).ok_or("unknown shape")?;
         let mut next = self.clone();
+        if next.last_changed != Some(i) {
+            next.streak_start_rev = self.revision;
+            next.last_changed = Some(i);
+        }
+        next.revision = self.revision.wrapping_add(1);
         let shape = &mut Arc::make_mut(&mut next.pages[i / PAGE])[i % PAGE];
         let old = Cells::new(shape.paint_bounds()).indexed();
         shape.transform.0[4] += dx;
@@ -540,6 +569,28 @@ mod tests {
         assert!(scene.translate_shape(1000, 1e12, 0.).is_err());
         assert!(scene.translate_shape(1000, f64::NAN, 0.).is_err());
         assert!(scene.translate_shape(999, 0., 0.).is_err());
+    }
+
+    #[test]
+    fn single_changed_since_tracks_single_shape_streaks_and_resets_on_other_shapes() {
+        let shapes = vec![
+            DrawShape::rect(1, Bounds::new(0., 0., 20., 20.), 0x112233),
+            DrawShape::rect(2, Bounds::new(30., 0., 20., 20.), 0x445566),
+        ];
+        let base = CanvasScene::new(shapes.clone()).unwrap();
+        let (id, rev0) = base.identity();
+        let m1 = base.translate_shape(2, 4., 2.).unwrap();
+        assert_eq!(m1.single_changed_since(id, rev0), Some(1));
+        let (_, rev1) = m1.identity();
+        let m2 = m1.translate_shape(2, 4., 2.).unwrap();
+        assert_eq!(m2.single_changed_since(id, rev0), Some(1));
+        assert_eq!(m2.single_changed_since(id, rev1), Some(1));
+        let (_, rev2) = m2.identity();
+        let m3 = m2.translate_shape(1, 2., 0.).unwrap();
+        assert_eq!(m3.single_changed_since(id, rev2), Some(0));
+        assert_eq!(m3.single_changed_since(id, rev1), None);
+        let other = CanvasScene::new(shapes).unwrap();
+        assert_eq!(other.single_changed_since(id, rev0), None);
     }
 }
 #[derive(Clone, Copy, Debug)]

@@ -27,8 +27,16 @@ Run the Live telemetry replay with `cargo test -p rustx-lab --lib --locked telem
 
 ## Continue RP-010
 
-Apple M3 Metal presentation, a drawable timeout retry, and CPU recovery after intentional device destruction passed. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D. Direct rectangle fills and pixel-aligned canvas clipping reduced rasterization p95. Preparation now takes longer than rasterization at p95 in both RustX paths on this workload. Profile preparation before choosing the next CPU optimization. Common input timestamps, complete CPU accounting, and Windows and Linux GPU evidence remain open.
-Apple M3 Metal presentation and Windows Direct3D 12 smoke checks passed. Native fixtures on both hosts passed a timeout retry and CPU recovery after intentional device destruction. For native smoke runs, `RUSTX_SMOKE_FRAMES` reports the renderer that completed each frame. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D. Preparation now takes longer than rasterization at p95 in both RustX paths. Profile preparation before choosing the next CPU optimization. Comparable GPU and presentation measurements and Linux GPU evidence remain open.
+Apple M3 Metal presentation and Windows Direct3D 12 / Vulkan smoke checks passed. Native fixtures on both hosts passed a drawable timeout retry and CPU recovery after intentional device destruction. For native smoke runs, `RUSTX_SMOKE_FRAMES` reports the renderer that completed each frame. The 2,000-shape CPU benchmark matches output across native RustX, RustX Wasm, and software Canvas 2D, and the rewritten Windows native CPU renderer beat software Canvas 2D on that grid workload.
+
+[Incremental projection and browser sync](ROADMAP.md#incremental-projection-and-browser-sync) and [split GPU canvas caching, HiDPI encoding, and layout short-circuiting](ROADMAP.md#split-gpu-canvas-cache-hidpi-encoding-and-layout-short-circuit) added zero-copy/incremental native AccessKit projection (`AccessibilityProjector`), `Engine::cpu_frame` + `semantics_sync()` + zero-copy `pixels_ptr()`/`pixels_len()` browser CPU uploads, split `(before, after)` GPU canvas caching, direct scaled Vello encoding (`scale != 1.0`), `desired_maximum_frame_latency = 1`, and unchanged-size Taffy short-circuiting. Run the windowless release probes with `cargo test --release -p rustx-lab --lib --locked scene_workspace -- --ignored --nocapture --test-threads=1`.
+
+Follow the [prioritized engineering improvements](ROADMAP.md#prioritized-engineering-improvements) for the next slices:
+
+1. Rebuild the Wasm bundle (`scripts/build-web.ps1` / `scripts/build-web.sh`) and replay live browser focus, editing, drag, and M3/Windows desktop presentation timing to verify the new web sync, zero-copy CPU upload, HiDPI encoding, and GPU swapchain latency end-to-end.
+2. Profile the remaining first-move latency spike and measure sustained 60 Hz update capacity on native GPU.
+3. Advance V05 responsive scheduling (Data filter scheduling and high-rate telemetry coalescing) and V06/V07 native services.
+4. Keep comparable GPU/presentation measurements, Linux GPU validation, and driver-induced loss recovery tracked as open evidence items.
 
 ## Finish RP-009 platform checks
 

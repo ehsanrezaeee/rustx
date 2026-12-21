@@ -113,6 +113,22 @@ struct TextContext {
     typography: rustx_core::Typography,
     epoch: u64,
 }
+#[derive(Clone, Copy)]
+struct MeasureCall {
+    known_width: Option<f32>,
+    known_height: Option<f32>,
+    available_width: f32,
+    size: Size<f32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MeasureRecord {
+    generation: u64,
+    calls: [Option<MeasureCall>; 4],
+    count: u8,
+    overflow: bool,
+}
+
 struct Entry {
     id: taffy::NodeId,
     context: Option<TextContext>,
@@ -121,6 +137,8 @@ struct Entry {
 pub struct LayoutEngine {
     tree: TaffyTree<TextContext>,
     nodes: HashMap<NodeId, Entry>,
+    measured: HashMap<taffy::NodeId, MeasureRecord>,
+    measure_generation: u64,
     content_paths: HashMap<NodeId, Vec<usize>>,
     editor_paths: Vec<Vec<usize>>,
     pub changed: usize,
@@ -136,6 +154,8 @@ impl Default for LayoutEngine {
         Self {
             tree,
             nodes: HashMap::new(),
+            measured: HashMap::new(),
+            measure_generation: 0,
             content_paths: HashMap::new(),
             editor_paths: Vec::new(),
             changed: 0,
@@ -442,6 +462,7 @@ impl LayoutEngine {
             .collect();
         for id in stale {
             let e = self.nodes.remove(&id).unwrap();
+            self.measured.remove(&e.id);
             let _ = self.tree.remove(e.id);
         }
         self.measure(id, width, height, text);
@@ -455,6 +476,8 @@ impl LayoutEngine {
 
     fn measure(&mut self, id: taffy::NodeId, width: f32, height: f32, text: &mut TextEngine) {
         self.measurements.clear();
+        self.measure_generation = self.measure_generation.wrapping_add(1);
+        let generation = self.measure_generation;
         let measured_nodes = if self.diagnostics {
             self.nodes
                 .iter()
@@ -464,6 +487,8 @@ impl LayoutEngine {
             HashMap::new()
         };
         let mut timings = HashMap::<NodeId, (f64, usize)>::new();
+        let measured = &mut self.measured;
+        let diagnostics = self.diagnostics;
         self.tree
             .compute_layout_with_measure(
                 id,
@@ -475,16 +500,16 @@ impl LayoutEngine {
                     let Some(context) = context else {
                         return Size::ZERO;
                     };
-                    let width = known.width.unwrap_or(match available.width {
+                    let available_width = known.width.unwrap_or(match available.width {
                         AvailableSpace::Definite(v) => v,
                         AvailableSpace::MinContent => 1.,
                         AvailableSpace::MaxContent => 1_000_000.,
                     });
-                    let started = self.diagnostics.then(crate::diagnostics::now);
+                    let started = diagnostics.then(crate::diagnostics::now);
                     let shaped = text.shape_with_typography(
                         &context.text,
                         context.size,
-                        width,
+                        available_width,
                         context.align,
                         context.direction,
                         &context.typography,
@@ -496,10 +521,31 @@ impl LayoutEngine {
                             entry.1 += 1;
                         }
                     }
-                    Size {
+                    let size = Size {
                         width: known.width.unwrap_or(shaped.width.ceil()),
                         height: known.height.unwrap_or(shaped.height.ceil()),
+                    };
+                    let rec = measured.entry(id).or_default();
+                    if rec.generation != generation {
+                        *rec = MeasureRecord {
+                            generation,
+                            calls: [None; 4],
+                            count: 0,
+                            overflow: false,
+                        };
                     }
+                    if (rec.count as usize) < rec.calls.len() {
+                        rec.calls[rec.count as usize] = Some(MeasureCall {
+                            known_width: known.width,
+                            known_height: known.height,
+                            available_width,
+                            size,
+                        });
+                        rec.count += 1;
+                    } else {
+                        rec.overflow = true;
+                    }
+                    size
                 },
             )
             .unwrap();
@@ -556,6 +602,7 @@ impl LayoutEngine {
                 return false;
             }
         }
+        let mut needs_relayout = false;
         for update in updates {
             let Some(path) = self.content_paths.get(&update.id) else {
                 // Selectable text can collapse its children in the snapshot.
@@ -584,6 +631,31 @@ impl LayoutEngine {
                             .set_node_context(entry.id, Some(context.clone()))
                             .unwrap();
                         self.changed += 1;
+                        let unchanged_size = self
+                            .measured
+                            .get(&entry.id)
+                            .filter(|rec| !rec.overflow && rec.count > 0)
+                            .is_some_and(|rec| {
+                                rec.calls[..rec.count as usize].iter().all(|call| {
+                                    let call = call.unwrap();
+                                    let shaped = text.shape_with_typography(
+                                        &context.text,
+                                        context.size,
+                                        call.available_width,
+                                        context.align,
+                                        context.direction,
+                                        &context.typography,
+                                    );
+                                    let next = Size {
+                                        width: call.known_width.unwrap_or(shaped.width.ceil()),
+                                        height: call.known_height.unwrap_or(shaped.height.ceil()),
+                                    };
+                                    next == call.size
+                                })
+                            });
+                        if !unchanged_size {
+                            needs_relayout = true;
+                        }
                     }
                     break;
                 }
@@ -607,7 +679,7 @@ impl LayoutEngine {
                 b = child;
             }
         }
-        if self.changed != 0 {
+        if needs_relayout {
             self.measure(self.nodes[&0].id, viewport.0, viewport.1, text);
             self.refresh_rects(root, 0., 0., scroll, true, changed_rects);
         }
@@ -667,5 +739,53 @@ impl LayoutEngine {
             rect,
             children,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use rustx_core::{dynamic, Node as ViewNode, Style, Widget};
+
+    #[test]
+    fn unchanged_size_text_update_skips_taffy_and_wrapping_text_relays_out() {
+        let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let out = saved.clone();
+        let mut engine = Engine::new(move |cx| {
+            let label = cx.signal("Selected object: 12 · x 660, y 0".to_owned());
+            *out.borrow_mut() = Some(label.clone());
+            ViewNode::widget(Widget::Column)
+                .style(Style::column().width(240.).gap(8.))
+                .children(vec![
+                    ViewNode::text("").id("status").children(vec![dynamic({
+                        let label = label.clone();
+                        move || ViewNode::text(label.get())
+                    })]),
+                    ViewNode::text("Below").id("below"),
+                ])
+        });
+        let label = saved.take().unwrap();
+        assert!(engine.frame(320., 240., 1.));
+        let gen_after_first = engine.layout.measure_generation;
+        let below_before = engine.boxes.as_ref().unwrap().find("below").unwrap().rect;
+
+        // Same-height single-line update skips Taffy measure completely.
+        let _ = label.set("Selected object: 12 · x 666, y 4".to_owned());
+        assert!(engine.frame(320., 240., 1.));
+        assert_eq!(engine.layout.measure_generation, gen_after_first);
+        assert_eq!(
+            engine.boxes.as_ref().unwrap().find("below").unwrap().rect,
+            below_before
+        );
+
+        // Long wrapping text changes height, triggers Taffy, and shifts sibling below.
+        let _ = label.set(
+            "A much longer status message that must wrap across multiple lines inside the 240px column"
+                .to_owned(),
+        );
+        assert!(engine.frame(320., 240., 1.));
+        assert_eq!(engine.layout.measure_generation, gen_after_first + 1);
+        let below_after = engine.boxes.as_ref().unwrap().find("below").unwrap().rect;
+        assert!(below_after.y0 > below_before.y0);
     }
 }

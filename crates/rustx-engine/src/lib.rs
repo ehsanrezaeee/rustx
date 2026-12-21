@@ -819,7 +819,7 @@ impl Engine {
         self.applied_scroll = self.scroll;
         let focus_moved = self.last_frame_focus != self.focus;
         self.last_frame_focus = self.focus;
-        if !incremental || self.layout.changed != 0 || reveal_focus || focus_moved {
+        if !incremental || !changed_rects.is_empty() || reveal_focus || focus_moved {
             for path in self.layout.editor_paths() {
                 let mut target = &mut *root;
                 let mut valid = true;
@@ -866,22 +866,15 @@ impl Engine {
         self.scene.reset();
         self.gpu_scene_ready = gpu;
         if gpu {
-            if scale == 1. {
-                // Encode directly into the reusable target at device scale.
-                self.painter.build_into(
-                    &mut self.scene,
-                    root,
-                    &mut self.text,
-                    &mut self.world,
-                    viewport,
-                    self.focus,
-                );
-            } else {
-                let logical =
-                    self.painter
-                        .build(root, &mut self.text, &mut self.world, viewport, self.focus);
-                self.scene.append(&logical, Some(Affine::scale(scale)));
-            }
+            self.painter.build_into_scaled(
+                &mut self.scene,
+                root,
+                &mut self.text,
+                &mut self.world,
+                viewport,
+                self.focus,
+                scale,
+            );
             if let Some((shape, ink)) = self.drag_preview() {
                 self.scene.fill(
                     vello::peniko::Fill::NonZero,

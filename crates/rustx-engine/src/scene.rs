@@ -47,6 +47,31 @@ struct Cached {
     key: PaintKey,
     scene: Scene,
 }
+#[derive(PartialEq)]
+struct CanvasCacheKey {
+    camera: rustx_core::drawing::Camera,
+    size: (f64, f64),
+    text_epoch: u64,
+    image_epoch: u64,
+}
+enum CanvasLayers {
+    Whole {
+        scene: Scene,
+        visible: usize,
+    },
+    Split {
+        pivot: usize,
+        before: Scene,
+        after: Scene,
+        static_visible: usize,
+    },
+}
+struct CachedCanvas {
+    scene_id: u64,
+    revision: u64,
+    key: CanvasCacheKey,
+    layers: CanvasLayers,
+}
 struct Hit {
     id: NodeId,
     shape: RoundedRect,
@@ -55,6 +80,7 @@ struct Hit {
 #[derive(Default)]
 pub struct SceneEngine {
     cache: HashMap<NodeId, Cached>,
+    canvas_cache: HashMap<NodeId, CachedCanvas>,
     seen: HashSet<NodeId>,
     pub(crate) images: HashMap<String, Image>,
     pub(crate) epoch: u64,
@@ -87,43 +113,57 @@ impl SceneEngine {
         self.images.insert(key, image);
         self.epoch += 1;
         self.cache.clear();
+        self.canvas_cache.clear();
         Ok(())
     }
     pub fn remove_image(&mut self, key: &str) {
         self.images.remove(key);
         self.epoch += 1;
         self.cache.clear();
+        self.canvas_cache.clear();
     }
     pub fn resource_stats(&self) -> (usize, usize, usize, usize) {
         (
             self.images.len(),
             self.images.values().map(|i| i.data.data().len()).sum(),
-            self.cache.len(),
+            self.cache.len() + self.canvas_cache.len(),
             self.cache_bytes(),
         )
     }
-    fn cache_bytes(&self) -> usize {
+    fn scene_bytes(scene: &Scene) -> usize {
         fn bytes<T>(v: &Vec<T>) -> usize {
             v.capacity() * std::mem::size_of::<T>()
         }
-        self.cache
+        let e = scene.encoding();
+        bytes(&e.path_tags)
+            + bytes(&e.path_data)
+            + bytes(&e.draw_tags)
+            + bytes(&e.draw_data)
+            + bytes(&e.transforms)
+            + bytes(&e.styles)
+            + bytes(&e.resources.patches)
+            + bytes(&e.resources.color_stops)
+            + bytes(&e.resources.glyphs)
+            + bytes(&e.resources.glyph_runs)
+            + bytes(&e.resources.normalized_coords)
+    }
+    fn cache_bytes(&self) -> usize {
+        let ui: usize = self
+            .cache
             .values()
-            .map(|c| {
-                let e = c.scene.encoding();
-                c.key.text.capacity()
-                    + bytes(&e.path_tags)
-                    + bytes(&e.path_data)
-                    + bytes(&e.draw_tags)
-                    + bytes(&e.draw_data)
-                    + bytes(&e.transforms)
-                    + bytes(&e.styles)
-                    + bytes(&e.resources.patches)
-                    + bytes(&e.resources.color_stops)
-                    + bytes(&e.resources.glyphs)
-                    + bytes(&e.resources.glyph_runs)
-                    + bytes(&e.resources.normalized_coords)
+            .map(|c| c.key.text.capacity() + Self::scene_bytes(&c.scene))
+            .sum();
+        let canvas: usize = self
+            .canvas_cache
+            .values()
+            .map(|c| match &c.layers {
+                CanvasLayers::Whole { scene, .. } => Self::scene_bytes(scene),
+                CanvasLayers::Split { before, after, .. } => {
+                    Self::scene_bytes(before) + Self::scene_bytes(after)
+                }
             })
-            .sum()
+            .sum();
+        ui + canvas
     }
     pub fn hit(&self, p: Point) -> Option<NodeId> {
         self.grid
@@ -223,6 +263,7 @@ impl SceneEngine {
     pub(crate) fn update_hits(&mut self, root: &BoxNode, viewport: Rect) {
         self.begin_frame();
         self.cache.clear();
+        self.canvas_cache.clear();
         self.index_hits(root, viewport, &mut Vec::new());
     }
 
@@ -278,11 +319,12 @@ impl SceneEngine {
         focus: Option<NodeId>,
     ) -> Scene {
         let mut scene = Scene::new();
-        self.build_into(&mut scene, root, text, world, viewport, focus);
+        self.build_into_scaled(&mut scene, root, text, world, viewport, focus, 1.);
         scene
     }
 
-    pub(crate) fn build_into(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_into_scaled(
         &mut self,
         scene: &mut Scene,
         root: &BoxNode,
@@ -290,10 +332,17 @@ impl SceneEngine {
         world: &mut Option<World>,
         viewport: Rect,
         focus: Option<NodeId>,
+        scale: f64,
     ) {
         self.begin_frame();
         let mut seen = std::mem::take(&mut self.seen);
         seen.clear();
+        let scale_transform = if scale == 1. {
+            Affine::IDENTITY
+        } else {
+            Affine::scale(scale)
+        };
+        let mut canvas_rebuilt = false;
         self.walk(
             root,
             text,
@@ -303,13 +352,247 @@ impl SceneEngine {
             scene,
             &mut seen,
             focus,
+            scale_transform,
+            &mut canvas_rebuilt,
         );
         self.cache.retain(|id, _| seen.contains(id));
+        self.canvas_cache.retain(|id, _| seen.contains(id));
         self.seen = seen;
-        if self.cache.len() > 4096 || (self.painted > 0 && self.cache_bytes() > 16 * 1024 * 1024) {
+        if self.cache.len() > 4096
+            || ((self.painted > 0 || canvas_rebuilt) && self.cache_bytes() > 16 * 1024 * 1024)
+        {
             self.cache.clear();
+            self.canvas_cache.clear();
         }
     }
+
+    fn encode_canvas_shape(
+        images: &HashMap<String, Image>,
+        text: &mut TextEngine,
+        target: &mut Scene,
+        item: &rustx_core::drawing::DrawShape,
+        camera: rustx_core::drawing::Camera,
+        prefix: Affine,
+    ) {
+        let transform = prefix * crate::drawing::canvas_transform(item, camera, (0., 0.));
+        match &item.primitive {
+            rustx_core::drawing::Primitive::Rect { radius } => {
+                let rect =
+                    RoundedRect::new(0., 0., item.bounds.width(), item.bounds.height(), *radius);
+                target.fill(Fill::NonZero, transform, color(item.fill), None, &rect)
+            }
+            rustx_core::drawing::Primitive::Path { stroke, .. } => {
+                let path = crate::drawing::shape_path(item);
+                target.fill(Fill::NonZero, transform, color(item.fill), None, &path);
+                if let Some((width, c)) = stroke {
+                    target.stroke(&Stroke::new(*width), transform, color(*c), None, &path);
+                }
+            }
+            rustx_core::drawing::Primitive::Text {
+                text: content,
+                size,
+            } => {
+                let shaped = text.shape(content, *size, item.bounds.width() as f32);
+                TextEngine::paint(target, &shaped, transform, color(item.fill));
+            }
+            rustx_core::drawing::Primitive::Image { key } => {
+                if let Some(image) = images.get(key) {
+                    target.draw_image(
+                        image,
+                        transform
+                            * Affine::scale_non_uniform(
+                                item.bounds.width() / image.width as f64,
+                                item.bounds.height() / image.height as f64,
+                            ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_canvas_drawing(
+        &mut self,
+        node_id: NodeId,
+        drawing: &rustx_core::drawing::CanvasScene,
+        camera: rustx_core::drawing::Camera,
+        rect: Rect,
+        scale_transform: Affine,
+        text: &mut TextEngine,
+        dest: &mut Scene,
+        canvas_rebuilt: &mut bool,
+    ) {
+        let (scene_id, revision) = drawing.identity();
+        let size = (rect.width(), rect.height());
+        let key = CanvasCacheKey {
+            camera,
+            size,
+            text_epoch: text.epoch,
+            image_epoch: self.epoch,
+        };
+        let canvas_origin = scale_transform * Affine::translate(rect.origin().to_vec2());
+        let world_bounds = camera.valid().then(|| {
+            rustx_core::drawing::Bounds::new(
+                camera.x,
+                camera.y,
+                size.0 / camera.zoom,
+                size.1 / camera.zoom,
+            )
+        });
+
+        enum Action {
+            ReuseWhole,
+            ReuseSplit(usize),
+            BuildSplit(usize),
+            BuildWhole,
+        }
+        let action = match self.canvas_cache.get(&node_id) {
+            Some(c) if c.key == key && c.scene_id == scene_id && c.revision == revision => {
+                match c.layers {
+                    CanvasLayers::Whole { .. } => Action::ReuseWhole,
+                    CanvasLayers::Split { pivot, .. } => Action::ReuseSplit(pivot),
+                }
+            }
+            Some(c) if c.key == key => {
+                if let Some(pivot) = drawing.single_changed_since(c.scene_id, c.revision) {
+                    match c.layers {
+                        CanvasLayers::Split {
+                            pivot: cached_pivot,
+                            ..
+                        } if cached_pivot == pivot => Action::ReuseSplit(pivot),
+                        _ => Action::BuildSplit(pivot),
+                    }
+                } else {
+                    Action::BuildWhole
+                }
+            }
+            _ => Action::BuildWhole,
+        };
+
+        match action {
+            Action::ReuseWhole => {
+                if let Some(CachedCanvas {
+                    layers: CanvasLayers::Whole { scene, visible },
+                    ..
+                }) = self.canvas_cache.get(&node_id)
+                {
+                    self.drawing_visible += *visible;
+                    dest.append(scene, Some(canvas_origin));
+                }
+            }
+            Action::ReuseSplit(pivot) => {
+                let item = drawing.shape(pivot);
+                let active_visible =
+                    world_bounds.is_some_and(|bounds| item.paint_bounds().intersects(bounds));
+                if let Some(cached) = self.canvas_cache.get_mut(&node_id) {
+                    cached.revision = revision;
+                    if let CanvasLayers::Split {
+                        before,
+                        after,
+                        static_visible,
+                        ..
+                    } = &cached.layers
+                    {
+                        self.drawing_visible += *static_visible + usize::from(active_visible);
+                        dest.append(before, Some(canvas_origin));
+                        if active_visible {
+                            Self::encode_canvas_shape(
+                                &self.images,
+                                text,
+                                dest,
+                                item,
+                                camera,
+                                canvas_origin,
+                            );
+                        }
+                        dest.append(after, Some(canvas_origin));
+                    }
+                }
+            }
+            Action::BuildSplit(pivot) => {
+                let ids = drawing.visible(camera, size.0, size.1);
+                let mut before = Scene::new();
+                let mut after = Scene::new();
+                let mut static_visible = 0usize;
+                let mut active_visible = false;
+                for id in ids {
+                    if id == pivot {
+                        active_visible = true;
+                        continue;
+                    }
+                    static_visible += 1;
+                    let target = if id < pivot { &mut before } else { &mut after };
+                    Self::encode_canvas_shape(
+                        &self.images,
+                        text,
+                        target,
+                        drawing.shape(id),
+                        camera,
+                        Affine::IDENTITY,
+                    );
+                }
+                self.drawing_visible += static_visible + usize::from(active_visible);
+                dest.append(&before, Some(canvas_origin));
+                if active_visible {
+                    Self::encode_canvas_shape(
+                        &self.images,
+                        text,
+                        dest,
+                        drawing.shape(pivot),
+                        camera,
+                        canvas_origin,
+                    );
+                }
+                dest.append(&after, Some(canvas_origin));
+                self.canvas_cache.insert(
+                    node_id,
+                    CachedCanvas {
+                        scene_id,
+                        revision,
+                        key,
+                        layers: CanvasLayers::Split {
+                            pivot,
+                            before,
+                            after,
+                            static_visible,
+                        },
+                    },
+                );
+                *canvas_rebuilt = true;
+            }
+            Action::BuildWhole => {
+                let ids = drawing.visible(camera, size.0, size.1);
+                let visible = ids.len();
+                let mut whole = Scene::new();
+                for id in ids {
+                    Self::encode_canvas_shape(
+                        &self.images,
+                        text,
+                        &mut whole,
+                        drawing.shape(id),
+                        camera,
+                        Affine::IDENTITY,
+                    );
+                }
+                self.drawing_visible += visible;
+                dest.append(&whole, Some(canvas_origin));
+                self.canvas_cache.insert(
+                    node_id,
+                    CachedCanvas {
+                        scene_id,
+                        revision,
+                        key,
+                        layers: CanvasLayers::Whole {
+                            scene: whole,
+                            visible,
+                        },
+                    },
+                );
+                *canvas_rebuilt = true;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
@@ -321,6 +604,8 @@ impl SceneEngine {
         scene: &mut Scene,
         seen: &mut HashSet<NodeId>,
         focus: Option<NodeId>,
+        scale_transform: Affine,
+        canvas_rebuilt: &mut bool,
     ) {
         seen.insert(b.node.id);
         let s = &b.node.style;
@@ -330,7 +615,7 @@ impl SceneEngine {
         }
         let shape = RoundedRect::from_rect(b.rect, f64::from(s.radius));
         if s.opacity < 1. {
-            scene.push_layer(Mix::Normal, s.opacity, Affine::IDENTITY, &viewport);
+            scene.push_layer(Mix::Normal, s.opacity, scale_transform, &viewport);
         }
         if visible {
             let content: Cow<'_, str> =
@@ -384,20 +669,20 @@ impl SceneEngine {
             }
             scene.append(
                 &self.cache[&b.node.id].scene,
-                Some(Affine::translate(b.rect.origin().to_vec2())),
+                Some(scale_transform * Affine::translate(b.rect.origin().to_vec2())),
             );
             for (rect, ink) in crate::controls::decorations(b) {
-                scene.fill(Fill::NonZero, Affine::IDENTITY, color(ink), None, &rect);
+                scene.fill(Fill::NonZero, scale_transform, color(ink), None, &rect);
             }
             if b.node.interactive {
                 self.add_hit(b, viewport, shape, clips);
             }
             if focus == Some(b.node.id) {
-                scene.push_layer(Mix::Clip, 1., Affine::IDENTITY, &shape);
+                scene.push_layer(Mix::Clip, 1., scale_transform, &shape);
                 for (rect, ink, alpha) in crate::editing::decorations(b, text) {
                     scene.fill(
                         Fill::NonZero,
-                        Affine::IDENTITY,
+                        scale_transform,
                         color(ink).with_alpha(alpha),
                         None,
                         &rect,
@@ -406,7 +691,7 @@ impl SceneEngine {
                 scene.pop_layer();
                 scene.stroke(
                     &Stroke::new(2.),
-                    Affine::IDENTITY,
+                    scale_transform,
                     color(0x8ef0c5),
                     None,
                     &RoundedRect::from_rect(b.rect.inset(2.), f64::from(s.radius)),
@@ -414,73 +699,42 @@ impl SceneEngine {
             }
         }
         if s.clip {
-            scene.push_layer(Mix::Clip, 1., Affine::IDENTITY, &shape);
+            scene.push_layer(Mix::Clip, 1., scale_transform, &shape);
             clips.push(shape);
         }
         if b.node.kind == Kind::Canvas && visible {
-            scene.push_layer(Mix::Clip, 1., Affine::IDENTITY, &shape);
+            scene.push_layer(Mix::Clip, 1., scale_transform, &shape);
             if let Some(drawing) = &b.node.drawing {
-                let camera = b.node.camera;
-                let ids = drawing.visible(camera, b.rect.width(), b.rect.height());
-                self.drawing_visible += ids.len();
-                for id in ids {
-                    let item = drawing.shape(id);
-                    let transform =
-                        crate::drawing::canvas_transform(item, camera, (b.rect.x0, b.rect.y0));
-                    match &item.primitive {
-                        rustx_core::drawing::Primitive::Rect { radius } => {
-                            let rect = RoundedRect::new(
-                                0.,
-                                0.,
-                                item.bounds.width(),
-                                item.bounds.height(),
-                                *radius,
-                            );
-                            scene.fill(Fill::NonZero, transform, color(item.fill), None, &rect)
-                        }
-                        rustx_core::drawing::Primitive::Path { stroke, .. } => {
-                            let path = crate::drawing::shape_path(item);
-                            scene.fill(Fill::NonZero, transform, color(item.fill), None, &path);
-                            if let Some((width, c)) = stroke {
-                                scene.stroke(
-                                    &Stroke::new(*width),
-                                    transform,
-                                    color(*c),
-                                    None,
-                                    &path,
-                                );
-                            }
-                        }
-                        rustx_core::drawing::Primitive::Text {
-                            text: content,
-                            size,
-                        } => {
-                            let shaped = text.shape(content, *size, item.bounds.width() as f32);
-                            TextEngine::paint(scene, &shaped, transform, color(item.fill));
-                        }
-                        rustx_core::drawing::Primitive::Image { key } => {
-                            if let Some(image) = self.images.get(key) {
-                                scene.draw_image(
-                                    image,
-                                    transform
-                                        * Affine::scale_non_uniform(
-                                            item.bounds.width() / image.width as f64,
-                                            item.bounds.height() / image.height as f64,
-                                        ),
-                                );
-                            }
-                        }
-                    }
-                }
+                self.paint_canvas_drawing(
+                    b.node.id,
+                    drawing,
+                    b.node.camera,
+                    b.rect,
+                    scale_transform,
+                    text,
+                    scene,
+                    canvas_rebuilt,
+                );
             }
             if let Some(world) = world {
-                world.paint(scene, b.rect)
+                world.paint_with_transform(scene, b.rect, scale_transform)
             }
             scene.pop_layer();
         }
         let viewport = b.clip_bounds(viewport);
         for c in &b.children {
-            self.walk(c, text, world, viewport, clips, scene, seen, focus);
+            self.walk(
+                c,
+                text,
+                world,
+                viewport,
+                clips,
+                scene,
+                seen,
+                focus,
+                scale_transform,
+                canvas_rebuilt,
+            );
         }
         if s.clip {
             clips.pop();
@@ -488,6 +742,96 @@ impl SceneEngine {
         }
         if s.opacity < 1. {
             scene.pop_layer();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use rustx_core::{
+        drawing::{Bounds, Camera, CanvasScene, DrawShape},
+        dynamic, Node as ViewNode, Style, Widget,
+    };
+
+    #[test]
+    fn split_canvas_cache_and_direct_scaled_encoding_match_fresh_scene() {
+        let shapes = vec![
+            DrawShape::rect(1, Bounds::new(0., 0., 40., 30.), 0x64b5f6),
+            DrawShape::rect(2, Bounds::new(20., 10., 40., 30.), 0xb5f36b),
+            DrawShape::rect(3, Bounds::new(40., 20., 40., 30.), 0xf2ab70),
+        ];
+        let initial = std::rc::Rc::new(CanvasScene::new(shapes).unwrap());
+        let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let out = saved.clone();
+        let mut engine = Engine::new(move |cx| {
+            let scene = cx.signal(initial.clone());
+            let camera = cx.signal(Camera::default());
+            *out.borrow_mut() = Some((scene.clone(), camera.clone()));
+            ViewNode::widget(Widget::Column).children(vec![dynamic({
+                let scene = scene.clone();
+                let camera = camera.clone();
+                move || {
+                    ViewNode::widget(Widget::Canvas)
+                        .style(Style::column().width(200.).height(120.))
+                        .drawing(scene.get())
+                        .camera(camera.get())
+                }
+            })])
+        });
+        let (scene_sig, camera_sig) = saved.take().unwrap();
+        let assert_matches = |engine: &mut Engine, scale: f64| {
+            let viewport = Rect::new(0., 0., 320., 200.);
+            let focus = engine.focused_node();
+            let boxes = engine.boxes.as_ref().unwrap();
+            let mut fresh = SceneEngine::default();
+            let mut expected = Scene::new();
+            fresh.build_into_scaled(
+                &mut expected,
+                boxes,
+                &mut engine.text,
+                &mut engine.world,
+                viewport,
+                focus,
+                scale,
+            );
+            assert_eq!(engine.painter.drawing_visible, fresh.drawing_visible);
+            let a = engine.scene.encoding();
+            let b = expected.encoding();
+            assert_eq!(a.n_paths, b.n_paths);
+            assert_eq!(a.n_clips, b.n_clips);
+            assert_eq!(a.path_data, b.path_data);
+            assert_eq!(a.draw_data, b.draw_data);
+            assert!(a.draw_tags == b.draw_tags);
+        };
+
+        for scale in [1., 2.] {
+            assert!(engine.frame(320., 200., scale));
+            assert_matches(&mut engine, scale);
+
+            // Move shape 2 twice (builds Split cache on move 1, reuses on move 2).
+            for _ in 0..2 {
+                let next = std::rc::Rc::new(scene_sig.get().translate_shape(2, 6., 4.).unwrap());
+                let _ = scene_sig.set(next);
+                assert!(engine.frame(320., 200., scale));
+                assert_matches(&mut engine, scale);
+            }
+
+            // Move shape 3 (switches Split pivot).
+            let next = std::rc::Rc::new(scene_sig.get().translate_shape(3, -10., 5.).unwrap());
+            let _ = scene_sig.set(next);
+            assert!(engine.frame(320., 200., scale));
+            assert_matches(&mut engine, scale);
+
+            // Pan camera (invalidates cached geometry cleanly).
+            let _ = camera_sig.set(Camera {
+                x: 12.,
+                y: -4.,
+                zoom: 1.25,
+            });
+            assert!(engine.frame(320., 200., scale));
+            assert_matches(&mut engine, scale);
         }
     }
 }

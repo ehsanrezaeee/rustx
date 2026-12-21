@@ -250,14 +250,20 @@ mod tests {
     #[test]
     #[ignore = "release timing probe, excludes GPU execution and presentation"]
     fn scene_workspace_drag_cost() {
-        drag_cost(|_| {});
+        drag_cost_at_scale(1., |_| {});
+    }
+
+    #[test]
+    #[ignore = "release timing probe at scale 2, excludes GPU execution and presentation"]
+    fn scene_workspace_hidpi_drag_cost() {
+        drag_cost_at_scale(2., |_| {});
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "release timing probe including AccessKit projection, excludes platform delivery"]
     fn scene_workspace_projection_cost() {
-        drag_cost(|engine| {
+        drag_cost_at_scale(1., |engine| {
             std::hint::black_box(rustx_engine::accessibility::project(engine, 1.));
         });
     }
@@ -353,19 +359,19 @@ mod tests {
         }
     }
 
-    fn drag_cost(project: impl Fn(&rustx_engine::Engine)) {
+    fn drag_cost_at_scale(scale: f64, project: impl Fn(&rustx_engine::Engine)) {
         let mut first = Vec::new();
         let mut later = Vec::new();
         for trial in 0..=50 {
             let (app, path, _) = scene_drag_fixture();
             let mut engine = app.into_engine();
             engine.pointer_down(path[0]);
-            engine.frame(960., 760., 1.);
+            engine.frame(960., 760., scale);
             project(&engine);
             for (step, point) in path[1..].iter().enumerate() {
                 let start = std::time::Instant::now();
                 engine.pointer_move(*point);
-                assert!(engine.frame(960., 760., 1.));
+                assert!(engine.frame(960., 760., scale));
                 project(&engine);
                 let elapsed = start.elapsed();
                 if trial != 0 {
@@ -869,6 +875,14 @@ mod browser {
     #[wasm_bindgen]
     pub fn pixels() -> Vec<u8> {
         APP.with(|a| a.borrow().as_ref().unwrap().cpu.pixmap.data().to_vec())
+    }
+    #[wasm_bindgen]
+    pub fn pixels_ptr() -> *const u8 {
+        APP.with(|a| a.borrow().as_ref().unwrap().cpu.pixmap.data().as_ptr())
+    }
+    #[wasm_bindgen]
+    pub fn pixels_len() -> usize {
+        APP.with(|a| a.borrow().as_ref().unwrap().cpu.pixmap.data().len())
     }
     #[wasm_bindgen]
     pub fn set_diagnostics(enabled: bool) {

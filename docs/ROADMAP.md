@@ -21,8 +21,6 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 | RP-005 | [Windows native CPU rendering](#windows-cpu-comparison) beat software Canvas 2D for the 2,000-rectangle grid. The [Windows GPU comparison](#v08-windows-scene-comparison) measures the Engine drag on a shared desktop clock. Full CPU accounting and sustained throughput remain open. |
 | RP-002, RP-003, RP-004, and RP-006 | Browser semantics cleanup, context isolation, browser resource accounting, and external-store snapshots have shipped. Real BFCache restoration and broader device checks remain open. |
 | RP-007 | Windows and macOS developer-package startup was verified. The current delivery builds from source and produces no app ZIP. Clean-machine and signed distribution checks remain open if binary distribution resumes. |
-| **RP-008** | Windows CPU checks cover keyboard focus, resize, and off-screen focus reveal, with UI Automation readback. Headless Edge, Debian 12 X11 under Xvfb, and a macOS Apple Silicon form passed nested focus reveal and dialog restoration. Disabled groups keep their descendants out of the tab order and expose disabled state to host semantics. In-app typed drag-and-drop with a Rust preview passed macOS CPU and Chrome Wasm CPU replays. Next replay nested scrolling on Windows and the form on a physical Linux desktop. Native pointer capture across window boundaries, clipboard, files, mixed DPI, multiple windows, and Wayland remain open. |
-| **RP-009** | A hands-on macOS Japanese – Romaji check placed the candidate window near the caret. A replay through the live macOS input context verified cancel, Japanese commit, and one-step undo. The macOS Applications demo exposed linked form labels and validation help through NSAccessibility, confined navigation to the active modal, and posted new feedback without repeating unchanged messages after Escape. VoiceOver and native input checks on Windows and Linux remain open. |
 | **RP-008** | Windows Applications passed nested focus reveal, wheel chaining, and dialog restoration on CPU and Direct3D 12 with UI Automation readback. Headless Edge, Debian 12 X11 under Xvfb, and a macOS Apple Silicon form also passed nested focus reveal and dialog restoration. Disabled groups keep their descendants out of the tab order and expose disabled state to host semantics. In-app typed drag-and-drop with a Rust preview passed macOS CPU and Chrome Wasm CPU replays. Physical Linux desktop, native pointer capture across window boundaries, clipboard, files, mixed DPI, multiple windows, and Wayland remain open. |
 | **RP-009** | The macOS Japanese – Romaji checks covered candidate placement, cancel, Japanese commit, and one-step undo. macOS NSAccessibility and Windows UI Automation each verified linked form labels and validation descriptions, modal confinement, and one announcement request per new form message with no duplicate after Escape. Windows and Linux live IME, human screen-reader sessions, and Linux accessibility checks remain open. |
 | **RP-010** | The M3 presented through Metal. Windows passed Direct3D 12 submission checks and a Vulkan Engine replay with DXGI desktop timing. Controlled timeout retries and recovery from intentional wgpu device destruction passed on both platforms. Linux GPU validation, driver-induced loss, sustained throughput and physical input timing remain open. |
@@ -31,6 +29,15 @@ RustX uses TSX-like markup for authoring and its own runtime and renderer. The p
 ## Next milestone · Reduce interactive frame cost
 
 The [Windows comparison](#v08-windows-scene-comparison) uses a common clock at scale 1. [Incremental content updates](#incremental-content-updates), [retained snapshots](#retained-snapshots-and-indexed-updates), and [incremental projection and browser sync](#incremental-projection-and-browser-sync) reduced windowless drag preparation, native AccessKit projection, and per-frame browser synchronization payload size. Next rebuild the Wasm bundle and replay live browser focus, editing, drag, and M3/Windows desktop timing (separating first and subsequent moves through presentation and measuring sustained update capacity at the same refresh rate). The [V08 protocol](VISION_IMPLEMENTATION.md#next-slice--native-gpu-benchmark) still requires comparable CPU accounting and closer visual parity.
+
+### Prioritized engineering improvements
+
+| Priority | Area | Concrete change | Status / expected impact |
+| --- | --- | --- | --- |
+| 1 | Live browser Wasm & desktop presentation replays | Rebuild the Wasm bundle (`scripts/build-web.ps1` / `scripts/build-web.sh`) with `semantics_sync()` and the new zero-copy `pixels_ptr()`/`pixels_len()` CPU view, then replay live Edge/Chrome, M3 WebGPU, and Windows DXGI desktop timing. | **Open (verification gate):** validates `237 KB → 222 B` sync, zero-copy browser CPU uploads, `desired_maximum_frame_latency = 1`, direct HiDPI encoding, and split GPU canvas caching end-to-end through display presentation. |
+| 2 | First-move latency & sustained throughput | Profile why the first drag move (`~195–212 µs` windowless, driven by initial split-cache build and desktop warm-up) costs more than subsequent moves (`~109–121 µs`) and measure sustained 60 Hz update capacity on native GPU. | **Open:** narrows the first-move latency spike and verifies sustained throughput for V08 acceptance. |
+| 3 | V05 responsive scheduling & V06/V07 services | Add budgeted/debounced filter scheduling for the 10,000-record Data workspace and update coalescing for 40–160+ Hz telemetry; unify overlapping `HttpClient`/`ServiceClient` contracts (V06) and implement the optional native background worker / loopback Rust HTTP server path (V07). | **Open:** keeps typing and dragging responsive under heavy data/stream load and unlocks pure-Rust desktop backend workflows. |
+| 4 | Platform & assistive-technology gates | Complete Windows/Linux live IME, spoken Narrator and VoiceOver sessions, physical Linux X11/Wayland desktop replays, and Firefox/Safari/mobile browser verification (RP-008, RP-009, RP-011). | **Open:** closes the remaining platform acceptance gates required for V10 release readiness. |
 
 ## V00 reference workloads
 
@@ -213,6 +220,30 @@ Five quiet release rounds ran `cargo test --release -p rustx-lab --lib --locked 
 | Same | Incremental `semantics_sync()` | 4.1–4.7 µs | 6.2–7.8 µs | 222 bytes per drag move (1 changed node) |
 
 These probes are windowless and exclude platform accessibility delivery, GPU execution, display presentation, and browser DOM execution. The source-built Windows release `rustx-lab` binary passed two CPU frames and two GPU frames with `RUSTX_SMOKE_FRAMES=2` on both `RUSTX_DEMO=engine` and `RUSTX_DEMO=applications`. Workspace checks passed 80 unit tests and one documentation test (with the loopback TCP test and four release timing probes ignored). `cargo fmt --all -- --check`, `npm run format:check`, a fresh `rustx-cli` build, and a Node ESM check of `SemanticProjection.syncCompact` (full sync, incremental update without touching unchanged elements, and modal `inert` tab confinement) passed. Because `wasm32-unknown-unknown` and `wasm-bindgen-cli` were not installed in this environment, the Wasm bundle was not rebuilt or replayed in a live browser; rebuild the Wasm bundle and verify browser focus, editing, drag, and M3/Windows desktop timing before claiming browser speed improvements.
+
+### Split GPU canvas cache, HiDPI encoding, and layout short-circuit
+
+On 2026-12-21 (`Windows 10 build 19045`, `12th Gen Intel Core i7-12700K`, Rust 1.90.0 release, 960 × 760), the next performance slice landed:
+
+- `CanvasScene` tracks scene lineage (`identity()`) and single-shape translation streaks (`single_changed_since()`). `SceneEngine` caches canvas drawings in canvas-local coordinates as either a whole `Scene` or a split `(before, after)` pair around an actively translated shape index so subsequent drag moves skip `CanvasScene::visible()` and encode only the moved shape.
+- `SceneEngine::build_into_scaled` encodes directly into `Engine.scene` at arbitrary `scale` (eliminating per-frame temporary `Scene` allocation and `append` at `scale != 1.0`). `Gpu::new` configures `desired_maximum_frame_latency = 1` on the native `wgpu` surface.
+- `LayoutEngine::measure` records per-node measure constraints/results and `LayoutEngine::update_content` skips full Taffy `measure` and `refresh_rects` when updated text leaves measure to identical dimensions (still running full relayout whenever wrapping or size changes).
+- `crates/rustx-web` and `examples/lab` export `pixels_ptr()` and `pixels_len()`, and `web/host.js` constructs `ImageData` directly over a `Uint8ClampedArray` view into Wasm linear memory for browser CPU uploads (retaining `pixels()` as a fallback).
+
+Five quiet release rounds ran `cargo test --release -p rustx-lab --lib --locked scene_workspace -- --ignored --nocapture --test-threads=1` (50 first moves and 150 later moves per round):
+
+| Probe | Move / scale | Median range across 5 runs | p95 range across 5 runs | Notes |
+| --- | --- | ---: | ---: | --- |
+| `scene_workspace_drag_cost` | First (scale 1) | 196.9–212.0 µs | 214.3–274.3 µs | Builds split canvas cache on move 1 |
+| Same | Later (scale 1) | 110.1–121.5 µs | 142.6–165.9 µs | Down from `162.0–164.7 µs` median before this slice |
+| `scene_workspace_hidpi_drag_cost` | First (scale 2) | 194.3–199.0 µs | 215.3–339.2 µs | Direct scaled encoding without temporary `Scene` |
+| Same | Later (scale 2) | 108.9–114.7 µs | 137.4–152.2 µs | Matches scale 1 drag preparation cost |
+| `scene_workspace_incremental_projection_cost` | First (scale 1) | 226.6–234.2 µs | 244.8–364.3 µs | Pointer dispatch + layout + Vello + `AccessibilityProjector` |
+| Same | Later (scale 1) | 126.4–129.2 µs | 149.1–175.9 µs | Down from `179.0–182.8 µs` prior slice (`313.0 µs` original baseline) |
+| `scene_workspace_projection_cost` | First / Later (scale 1) | 296.8–303.4 / 207.7–211.5 µs | 331.0–371.1 / 238.1–280.0 µs | Full `accessibility::project` |
+| `scene_workspace_web_sync_cost` | Legacy / Incremental | 1.459–1.499 ms / 4.2–4.5 µs | 1.648–1.852 ms / 6.7–8.3 µs | `237,108 B` vs `222 B` |
+
+The source-built Windows release `rustx-lab` binary passed two CPU frames and two GPU frames (`RUSTX_SMOKE_FRAMES=2`) on both `RUSTX_DEMO=engine` and `RUSTX_DEMO=applications` with `desired_maximum_frame_latency = 1`. Workspace tests passed 83 unit checks and one documentation test (with the loopback TCP check and five timing probes ignored). `cargo fmt --all -- --check`, `npm run format:check`, and a fresh `rustx-cli` build passed. Live browser Wasm replay (including `pixels_ptr`/`pixels_len` upload and `semantics_sync()`), desktop presentation latency timing (DXGI / Metal), and sustained throughput remain open until Wasm tooling and desktop presentation harnesses are run.
 
 ### V08 Windows scene comparison
 

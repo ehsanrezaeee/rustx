@@ -137,8 +137,15 @@ async function mountHost() {
       if (canvas.height !== ph) canvas.height = ph;
       if (app.frame(w, h, dpr)) {
         draws++;
-        if (renderer === 'cpu')
-          ctx.putImageData(new ImageData(new Uint8ClampedArray(app.pixels()), pw, ph), 0, 0);
+        if (renderer === 'cpu') {
+          const expected = pw * ph * 4;
+          const len = app.pixels_len ? app.pixels_len() : 0;
+          const data =
+            app.pixels_ptr && instance?.memory && len === expected
+              ? new Uint8ClampedArray(instance.memory.buffer, app.pixels_ptr(), len)
+              : new Uint8ClampedArray(app.pixels());
+          ctx.putImageData(new ImageData(data, pw, ph), 0, 0);
+        }
         sync();
         if (config.devtools) window.rustx?.recordFrame?.(performance.now() - started);
       }

@@ -36,7 +36,7 @@ impl Gpu {
         let wake = Arc::downgrade(&window);
         let mut context = RenderContext::new();
         let size = window.inner_size();
-        let surface = context
+        let mut surface = context
             .create_surface(
                 window,
                 size.width.max(1),
@@ -45,6 +45,11 @@ impl Gpu {
             )
             .await
             .map_err(|e| e.to_string())?;
+        if surface.config.desired_maximum_frame_latency != 1 {
+            surface.config.desired_maximum_frame_latency = 1;
+            let device = &context.devices[surface.dev_id].device;
+            surface.surface.configure(device, &surface.config);
+        }
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
         let device = &context.devices[surface.dev_id].device;

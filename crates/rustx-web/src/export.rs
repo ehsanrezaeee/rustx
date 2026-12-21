@@ -223,6 +223,14 @@ macro_rules! export_app {
                 APP.with(|a| a.borrow().as_ref().unwrap().cpu.pixmap.data().to_vec())
             }
             #[wasm_bindgen]
+            pub fn pixels_ptr() -> *const u8 {
+                APP.with(|a| a.borrow().as_ref().unwrap().cpu.pixmap.data().as_ptr())
+            }
+            #[wasm_bindgen]
+            pub fn pixels_len() -> usize {
+                APP.with(|a| a.borrow().as_ref().unwrap().cpu.pixmap.data().len())
+            }
+            #[wasm_bindgen]
             pub fn set_diagnostics(enabled: bool) {
                 APP.with(|a| {
                     a.borrow_mut()

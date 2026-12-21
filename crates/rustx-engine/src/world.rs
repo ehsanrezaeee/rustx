@@ -104,6 +104,14 @@ impl World {
             })
     }
     pub fn paint(&mut self, scene: &mut Scene, viewport: Rect) {
+        self.paint_with_transform(scene, viewport, Affine::IDENTITY);
+    }
+    pub(crate) fn paint_with_transform(
+        &mut self,
+        scene: &mut Scene,
+        viewport: Rect,
+        transform: Affine,
+    ) {
         let c = self.camera;
         let ids = self.query(Rect::new(
             c.x,
@@ -121,7 +129,7 @@ impl World {
             );
             scene.fill(
                 Fill::NonZero,
-                Affine::IDENTITY,
+                transform,
                 crate::color(s.color),
                 None,
                 &RoundedRect::from_rect(rect, 6. * c.zoom),
