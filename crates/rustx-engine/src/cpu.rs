@@ -16,6 +16,7 @@ pub struct CpuRenderer {
     canvas_raster: Option<CanvasRaster>,
     retained_canvas_this_frame: bool,
     focused: Option<u64>,
+    hovered: Option<u64>,
     pub visited: usize,
     pub culled: usize,
     pub drawing_visible: usize,
@@ -66,12 +67,9 @@ fn geometry_path(p: &vello::kurbo::BezPath, scale: f32) -> Path {
     b.finish().unwrap()
 }
 fn color(v: u32, alpha: f32) -> Color {
-    Color::from_rgba8(
-        (v >> 16) as u8,
-        (v >> 8) as u8,
-        v as u8,
-        (alpha.clamp(0., 1.) * 255.) as u8,
-    )
+    let (r, g, b, a) = rustx_core::color_parts(v);
+    let combined = ((f32::from(a) / 255.) * alpha.clamp(0., 1.) * 255.).round() as u8;
+    Color::from_rgba8(r, g, b, combined)
 }
 
 fn axis_aligned_rect(transform: Affine, width: f64, height: f64, scale: f32) -> Option<Rect> {
@@ -138,11 +136,12 @@ impl CpuRenderer {
         Self {
             pixmap: Pixmap::new(w, h).unwrap(),
             fonts: HashMap::new(),
-            glyphs: crate::cache::BudgetCache::new(2048, 4 * 1024 * 1024),
-            canvas_clips: crate::cache::BudgetCache::new(4, 8 * 1024 * 1024),
+            glyphs: crate::cache::BudgetCache::new(1024, 2 * 1024 * 1024),
+            canvas_clips: crate::cache::BudgetCache::new(2, 2 * 1024 * 1024),
             canvas_raster: None,
             retained_canvas_this_frame: false,
             focused: None,
+            hovered: None,
             visited: 0,
             culled: 0,
             drawing_visible: 0,
@@ -274,7 +273,21 @@ impl CpuRenderer {
         scale: f32,
         focused: Option<u64>,
     ) {
+        self.draw_with_state(root, text, w, h, scale, focused, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_state(
+        &mut self,
+        root: &BoxNode,
+        text: &mut TextEngine,
+        w: u32,
+        h: u32,
+        scale: f32,
+        focused: Option<u64>,
+        hovered: Option<u64>,
+    ) {
         self.focused = focused;
+        self.hovered = hovered;
         if self.pixmap.width() != w || self.pixmap.height() != h {
             self.pixmap = Pixmap::new(w.max(1), h.max(1)).unwrap();
         }
@@ -379,29 +392,67 @@ impl CpuRenderer {
         mask: Option<&Mask>,
         alpha: f32,
     ) {
-        let s = &b.node.style;
-        let p = path(b.rect, s.radius, scale);
+        let is_hovered = self.hovered == Some(b.node.id) && b.node.style.hover.is_some();
+        let eff_style: std::borrow::Cow<'_, rustx_core::Style> = if is_hovered {
+            std::borrow::Cow::Owned(b.node.style.with_hover())
+        } else {
+            std::borrow::Cow::Borrowed(&b.node.style)
+        };
+        let s = eff_style.as_ref();
+        let rect = if s.translate != (0., 0.) {
+            b.rect + vello::kurbo::Vec2::new(f64::from(s.translate.0), f64::from(s.translate.1))
+        } else {
+            b.rect
+        };
+        let p = path(rect, s.radius, scale);
         let mut paint = Paint::default();
         paint.anti_alias = true;
         if let Some(shadow) = s.shadow {
             self.paint_shadow(b, shadow, scale, mask, alpha);
         }
-        if let Some((a, z)) = s.gradient {
-            paint.shader = LinearGradient::new(
-                Point::from_xy(b.rect.x0 as f32 * scale, b.rect.y0 as f32 * scale),
-                Point::from_xy(b.rect.x1 as f32 * scale, b.rect.y1 as f32 * scale),
+        if !s.gradient_stops.is_empty() {
+            let ((x0, y0), (x1, y1)) =
+                crate::scene::gradient_endpoints(s.gradient_angle, rect.width(), rect.height());
+            let stops: Vec<GradientStop> = s
+                .gradient_stops
+                .iter()
+                .map(|&(pos, col)| GradientStop::new(pos, color(col, alpha)))
+                .collect();
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy((rect.x0 + x0) as f32 * scale, (rect.y0 + y0) as f32 * scale),
+                Point::from_xy((rect.x0 + x1) as f32 * scale, (rect.y0 + y1) as f32 * scale),
+                stops,
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                paint.shader = shader;
+                self.pixmap
+                    .fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
+            }
+        } else if let Some((a, z)) = s.gradient {
+            let ((x0, y0), (x1, y1)) =
+                crate::scene::gradient_endpoints(s.gradient_angle, rect.width(), rect.height());
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy((rect.x0 + x0) as f32 * scale, (rect.y0 + y0) as f32 * scale),
+                Point::from_xy((rect.x0 + x1) as f32 * scale, (rect.y0 + y1) as f32 * scale),
                 vec![
                     GradientStop::new(0., color(a, alpha)),
                     GradientStop::new(1., color(z, alpha)),
                 ],
                 SpreadMode::Pad,
                 Transform::identity(),
-            )
-            .unwrap();
-            self.pixmap
-                .fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
+            ) {
+                paint.shader = shader;
+                self.pixmap
+                    .fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
+            }
         } else if let Some(c) = s.background {
-            if mask.is_none() && alpha == 1. && s.radius == 0. && pixel_aligned(p.bounds(), 8191.) {
+            if mask.is_none()
+                && alpha == 1.
+                && rustx_core::color_parts(c).3 == 255
+                && s.radius == 0.
+                && pixel_aligned(p.bounds(), 8191.)
+            {
                 fill_opaque(&mut self.pixmap, p.bounds(), c);
             } else {
                 paint.set_color(color(c, alpha));
@@ -411,7 +462,7 @@ impl CpuRenderer {
         }
         if let Some((w, c)) = s.border {
             paint.set_color(color(c, alpha));
-            let border = path(b.rect.inset(-f64::from(w) * 0.5), s.radius, scale);
+            let border = path(rect.inset(-f64::from(w) * 0.5), s.radius, scale);
             self.pixmap.stroke_path(
                 &border,
                 &paint,
@@ -439,24 +490,57 @@ impl CpuRenderer {
             None
         };
         let child_mask = clip.as_ref().or(mask);
-        if matches!(b.node.kind, Kind::Text | Kind::Button | Kind::Input) {
+        let paint_text = (matches!(b.node.kind, Kind::Text | Kind::Input)
+            || (b.node.kind == Kind::Button && !crate::layout::has_element_children(&b.node)))
+            && b.node.role != Some("slider");
+        if paint_text {
             let label_inset = crate::controls::label_inset(&b.node);
-            let shaped = text.shape_node(
-                &b.node,
-                (b.rect.width() as f32 - s.padding_horizontal() - label_inset).max(1.),
-            );
-            self.paint_text(
-                &shaped,
-                vello::kurbo::Affine::translate((
-                    b.rect.x0 + f64::from(s.padding_left() + label_inset),
-                    b.rect.y0 + s.padding_top() as f64
-                        - f64::from(b.node.editing.as_ref().map_or(0., |e| e.scroll_y)),
-                )),
-                s.color,
-                child_mask,
-                alpha,
-                scale,
-            );
+            let raw_text = b.node.text_content();
+            let (display_text, is_placeholder) = if b.node.kind == Kind::Input
+                && raw_text.is_empty()
+                && b.node.control.placeholder.is_some()
+            {
+                (b.node.control.placeholder.clone().unwrap_or_default(), true)
+            } else {
+                (raw_text, false)
+            };
+            if !display_text.is_empty() {
+                let mut typography = s.typography.clone();
+                if b.node.editing.is_some() {
+                    typography.max_lines = None;
+                }
+                let shaped = text.shape_with_typography(
+                    &display_text,
+                    s.font_size,
+                    (rect.width() as f32 - s.padding_horizontal() - label_inset).max(1.),
+                    s.text_align,
+                    s.text_direction,
+                    &typography,
+                );
+                let inner_h = (rect.height() as f32 - s.padding_vertical()).max(0.);
+                let center_y = b.node.kind == Kind::Button
+                    || (b.node.kind == Kind::Text
+                        && (s.align == rustx_core::Align::Center
+                            || s.justify == rustx_core::Justify::Center));
+                let y_extra = if center_y {
+                    ((inner_h - shaped.height) * 0.5).max(0.)
+                } else {
+                    0.
+                };
+                let text_alpha = if is_placeholder { alpha * 0.45 } else { alpha };
+                self.paint_text(
+                    &shaped,
+                    vello::kurbo::Affine::translate((
+                        rect.x0 + f64::from(s.padding_left() + label_inset),
+                        rect.y0 + f64::from(s.padding_top() + y_extra)
+                            - f64::from(b.node.editing.as_ref().map_or(0., |e| e.scroll_y)),
+                    )),
+                    s.color,
+                    child_mask,
+                    text_alpha,
+                    scale,
+                );
+            }
         }
         if b.node.kind == Kind::Image {
             if let Some(image) = self.images.get(&b.node.text) {
@@ -571,11 +655,13 @@ impl CpuRenderer {
             }
         }
         let mut image = Pixmap::new(w, h).unwrap();
+        let (sr, sg, sb, sa) = rustx_core::color_parts(shadow.color);
+        let shadow_alpha = alpha * (f32::from(sa) / 255.);
         for (pixel, a) in image.data_mut().chunks_exact_mut(4).zip(blurred) {
-            let a = (a * alpha).clamp(0., 255.) as u16;
-            pixel[0] = (((shadow.color >> 16) & 255) as u16 * a / 255) as u8;
-            pixel[1] = (((shadow.color >> 8) & 255) as u16 * a / 255) as u8;
-            pixel[2] = ((shadow.color & 255) as u16 * a / 255) as u8;
+            let a = (a * shadow_alpha).clamp(0., 255.) as u16;
+            pixel[0] = (u16::from(sr) * a / 255) as u8;
+            pixel[1] = (u16::from(sg) * a / 255) as u8;
+            pixel[2] = (u16::from(sb) * a / 255) as u8;
             pixel[3] = a as u8;
         }
         self.pixmap.draw_pixmap(
@@ -647,22 +733,25 @@ impl CpuRenderer {
                         continue;
                     }
                 }
+                let (ir, ig, ib, ia) = rustx_core::color_parts(ink);
+                let eff_alpha = alpha * (f32::from(ia) / 255.);
                 let mut glyph = Pixmap::new(m.width as u32, m.height as u32).unwrap();
                 for (dst, a) in glyph.data_mut().chunks_exact_mut(4).zip(bytes) {
-                    let a = (*a as f32 * alpha) as u16;
-                    dst[0] = (((ink >> 16) & 255) as u16 * a / 255) as u8;
-                    dst[1] = (((ink >> 8) & 255) as u16 * a / 255) as u8;
-                    dst[2] = ((ink & 255) as u16 * a / 255) as u8;
+                    let a = (*a as f32 * eff_alpha) as u16;
+                    dst[0] = (u16::from(ir) * a / 255) as u8;
+                    dst[1] = (u16::from(ig) * a / 255) as u8;
+                    dst[2] = (u16::from(ib) * a / 255) as u8;
                     dst[3] = a as u8;
                 }
+                let paint_cfg = PixmapPaint {
+                    quality: FilterQuality::Bilinear,
+                    ..Default::default()
+                };
                 self.pixmap.draw_pixmap(
                     0,
                     0,
                     glyph.as_ref(),
-                    &PixmapPaint {
-                        quality: FilterQuality::Bilinear,
-                        ..Default::default()
-                    },
+                    &paint_cfg,
                     Transform::from_row(
                         t[0] as f32,
                         t[1] as f32,
@@ -673,6 +762,23 @@ impl CpuRenderer {
                     ),
                     mask,
                 );
+                if run.fake_bold {
+                    self.pixmap.draw_pixmap(
+                        0,
+                        0,
+                        glyph.as_ref(),
+                        &paint_cfg,
+                        Transform::from_row(
+                            t[0] as f32,
+                            t[1] as f32,
+                            t[2] as f32,
+                            t[3] as f32,
+                            t[4] as f32 + 0.55 * scale,
+                            t[5] as f32,
+                        ),
+                        mask,
+                    );
+                }
             }
         }
     }
@@ -800,13 +906,15 @@ impl CpuRenderer {
                     mask,
                 ),
                 rustx_core::drawing::Primitive::Path { stroke, .. } => {
-                    self.pixmap.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        mask,
-                    );
+                    if rustx_core::color_parts(shape.fill).3 > 0 {
+                        self.pixmap.fill_path(
+                            &path,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            mask,
+                        );
+                    }
                     if let Some((width, c)) = stroke {
                         paint.set_color(color(*c, alpha));
                         let outline = vello::kurbo::stroke(
@@ -851,12 +959,188 @@ impl CpuRenderer {
                         }
                     }
                 }
+                rustx_core::drawing::Primitive::StrokePath {
+                    width,
+                    color: stroke_col,
+                    round_cap,
+                    dash,
+                    ..
+                } => {
+                    paint.set_color(color(*stroke_col, alpha));
+                    let mut st = vello::kurbo::Stroke::new(*width);
+                    if *round_cap {
+                        st = st
+                            .with_caps(vello::kurbo::Cap::Round)
+                            .with_join(vello::kurbo::Join::Round);
+                    }
+                    if let Some((on, off)) = dash {
+                        st = st.with_dashes(0., [*on, *off]);
+                    }
+                    let outline = vello::kurbo::stroke(
+                        geometry.iter(),
+                        &st,
+                        &vello::kurbo::StrokeOpts::default(),
+                        0.05,
+                    );
+                    let mut outline_builder = PathBuilder::new();
+                    for el in outline.elements() {
+                        match *el {
+                            PathEl::MoveTo(p) => {
+                                let (x, y) = map(p);
+                                outline_builder.move_to(x, y);
+                            }
+                            PathEl::LineTo(p) => {
+                                let (x, y) = map(p);
+                                outline_builder.line_to(x, y);
+                            }
+                            PathEl::QuadTo(p, q) => {
+                                let (x, y) = map(p);
+                                let (a, b) = map(q);
+                                outline_builder.quad_to(x, y, a, b);
+                            }
+                            PathEl::CurveTo(p, q, r) => {
+                                let (x, y) = map(p);
+                                let (a, b) = map(q);
+                                let (c, d) = map(r);
+                                outline_builder.cubic_to(x, y, a, b, c, d);
+                            }
+                            PathEl::ClosePath => outline_builder.close(),
+                        }
+                    }
+                    if let Some(path) = outline_builder.finish() {
+                        self.pixmap.fill_path(
+                            &path,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            mask,
+                        );
+                    }
+                }
+                rustx_core::drawing::Primitive::GradientPath {
+                    start,
+                    end,
+                    stops,
+                    stroke,
+                    ..
+                } => {
+                    let b_shape = shape.bounds;
+                    let (x0, y0) = map(vello::kurbo::Point::new(
+                        start.0 - b_shape.x0,
+                        start.1 - b_shape.y0,
+                    ));
+                    let (x1, y1) = map(vello::kurbo::Point::new(
+                        end.0 - b_shape.x0,
+                        end.1 - b_shape.y0,
+                    ));
+                    let grad_stops: Vec<GradientStop> = stops
+                        .iter()
+                        .map(|&(pos, col)| GradientStop::new(pos, color(col, alpha)))
+                        .collect();
+                    if let Some(shader) = LinearGradient::new(
+                        Point::from_xy(x0, y0),
+                        Point::from_xy(x1, y1),
+                        grad_stops,
+                        SpreadMode::Pad,
+                        Transform::identity(),
+                    ) {
+                        paint.shader = shader;
+                        self.pixmap.fill_path(
+                            &path,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            mask,
+                        );
+                    }
+                    if let Some((width, c)) = stroke {
+                        let mut sp = Paint::default();
+                        sp.anti_alias = true;
+                        sp.set_color(color(*c, alpha));
+                        let outline = vello::kurbo::stroke(
+                            geometry.iter(),
+                            &vello::kurbo::Stroke::new(*width),
+                            &vello::kurbo::StrokeOpts::default(),
+                            0.05,
+                        );
+                        let mut ob = PathBuilder::new();
+                        for el in outline.elements() {
+                            match *el {
+                                PathEl::MoveTo(p) => {
+                                    let (x, y) = map(p);
+                                    ob.move_to(x, y);
+                                }
+                                PathEl::LineTo(p) => {
+                                    let (x, y) = map(p);
+                                    ob.line_to(x, y);
+                                }
+                                PathEl::QuadTo(p, q) => {
+                                    let (x, y) = map(p);
+                                    let (a, b) = map(q);
+                                    ob.quad_to(x, y, a, b);
+                                }
+                                PathEl::CurveTo(p, q, r) => {
+                                    let (x, y) = map(p);
+                                    let (a, b) = map(q);
+                                    let (c, d) = map(r);
+                                    ob.cubic_to(x, y, a, b, c, d);
+                                }
+                                PathEl::ClosePath => ob.close(),
+                            }
+                        }
+                        if let Some(p) = ob.finish() {
+                            self.pixmap.fill_path(
+                                &p,
+                                &sp,
+                                FillRule::Winding,
+                                Transform::identity(),
+                                mask,
+                            );
+                        }
+                    }
+                }
                 rustx_core::drawing::Primitive::Text {
                     text: content,
                     size,
                 } => {
                     let shaped = text.shape(content, *size, shape.bounds.width() as f32);
                     self.paint_text(&shaped, t, shape.fill, mask, alpha, scale);
+                }
+                rustx_core::drawing::Primitive::StyledText {
+                    text: content,
+                    size,
+                    align,
+                    weight,
+                    family,
+                    shadow,
+                } => {
+                    let typography = rustx_core::Typography {
+                        family: family.clone(),
+                        weight: *weight,
+                        line_height: None,
+                        max_lines: None,
+                    };
+                    let shaped = text.shape_with_typography(
+                        content,
+                        *size,
+                        shape.bounds.width() as f32,
+                        *align,
+                        rustx_core::TextDirection::Auto,
+                        &typography,
+                    );
+                    let y_off = ((shape.bounds.height() - f64::from(shaped.height)) * 0.5).max(0.);
+                    let placed = t * vello::kurbo::Affine::translate((0., y_off));
+                    if let Some(sh) = shadow {
+                        self.paint_text(
+                            &shaped,
+                            placed * vello::kurbo::Affine::translate((0., 1.0)),
+                            *sh,
+                            mask,
+                            alpha,
+                            scale,
+                        );
+                    }
+                    self.paint_text(&shaped, placed, shape.fill, mask, alpha, scale);
                 }
                 rustx_core::drawing::Primitive::Image { key } => {
                     if let Some(image) = self.images.get(key) {

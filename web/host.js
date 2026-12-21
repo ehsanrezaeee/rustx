@@ -364,9 +364,9 @@ async function mountHost() {
     if (disposed) return { dispose };
     app.init_app(JSON.stringify(network.capabilities()));
     app.service_capabilities(JSON.stringify(services.capabilities()));
-    const requested = new URLSearchParams(location.search).get('renderer') || 'auto';
+    const requested = new URLSearchParams(location.search).get('renderer') || 'cpu';
     let reason = '';
-    if (requested !== 'cpu' && navigator.gpu) {
+    if (requested === 'gpu' && navigator.gpu) {
       try {
         await initGPU();
         if (disposed) {

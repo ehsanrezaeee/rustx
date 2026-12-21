@@ -471,7 +471,7 @@ impl Node {
     fn interactive(&self) -> bool {
         self.on_click.is_some()
             || self.on_input.is_some()
-            || self.drawing.is_some()
+            || self.on_canvas.is_some()
             || self.on_scroll.is_some()
             || self.on_scroll_to.is_some()
             || self.control.editable

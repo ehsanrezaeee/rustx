@@ -38,6 +38,7 @@ The [latest Windows measurements](#windows-drag-and-browser-measurements-after-c
 | 2 | First move | Compare split-layer construction and pointer dispatch under cold and warm interaction. Check startup, cache capacity and the desktop endpoint after each change. | First scene preparation took 73.7 µs median versus 16.1 µs on later moves. Desktop p95 was similar across moves. |
 | 3 | V05 responsive scheduling & V06/V07 services | Add budgeted/debounced filter scheduling for the 10,000-record Data workspace and update coalescing for 40–160+ Hz telemetry; unify overlapping `HttpClient`/`ServiceClient` contracts (V06) and implement the optional native background worker / loopback Rust HTTP server path (V07). | **Open:** keeps typing and dragging responsive under heavy data/stream load and unlocks pure-Rust desktop backend workflows. |
 | 4 | Platform & assistive-technology gates | Complete Windows/Linux live IME, spoken Narrator and VoiceOver sessions, physical Linux X11/Wayland desktop replays, and Firefox/Safari/mobile browser verification (RP-008, RP-009, RP-011). | **Open:** closes the remaining platform acceptance gates required for V10 release readiness. |
+| 5 | UI parity & lean GPU memory | Core UI parity items (button vertical centering, child layout inside `Kind::Button`, stroke-only vector paths & icons, `TextEngine` default family + synthetic bold + `Primitive::StyledText`, `TextAlign::Left`/`Right`, `HoverStyle` + `CanvasEvent::Hover` + cursors, RGBA colors, directional multi-stop & Canvas gradients, slider track/thumb, placeholders, and viewport clear-color sync) have shipped. Remaining open: backdrop blur, radial/text gradients, declarative transitions/keyframes, native RTL Flex auto-reversal, sticky table headers, and dynamically sized GPU buffers to remove Vello 0.5.1's hardcoded 157 MB floor. | **In progress:** tracked in [Insurance Atlas parity gaps](INSURANCE_ATLAS_PARITY_GAPS.md). |
 
 ## V00 reference workloads
 
@@ -51,6 +52,20 @@ The [reference workload specifications](VISION_IMPLEMENTATION.md#v00--define-the
 | Open the workspace | **Engine** starts from a fixed scene and runs from source in native and web builds. | V09 instruments presentation of the first usable frame and runs the cold and warm comparisons. |
 
 ## Evidence
+
+### Memory footprint reduction and Insurance Atlas parity audit
+
+On 2026-12-21 on Windows, profiling `examples/insurance-atlas` and `examples/lab` revealed ~470–532 MB native RAM and ~967 MB total Chrome RAM under WebGPU caused by three stacked allocations: `vello::util::RenderContext` requesting `wgpu::MemoryHints::Performance`, Vello's `num_init_threads: None` spawning 18 parallel shader compilation threads, and `vello_encoding 0.5.1`'s hardcoded 157 MB `paris-30k` GPU buffer floor (`BufferSizes::new`), compounded by Windows `wgpu` selecting Vulkan (+117 MB vs Direct3D 12) and oversized engine cache limits.
+
+`crates/rustx-engine/src/gpu.rs` and `crates/rustx-web/src/lib.rs` now construct `wgpu` directly with `MemoryHints::MemoryUsage`, single-threaded shader initialization (`num_init_threads = 1`), and Windows Direct3D 12 preference (with `PRIMARY` fallback). Default presentation in `crates/rustx-engine/src/host.rs` and `web/host.js` now uses RustX's `CpuRenderer` (opt-in GPU via `RUSTX_RENDERER=gpu` / `?renderer=gpu`), and cache caps were tightened across `CpuRenderer`, `TextEngine`, and `SceneEngine`.
+
+| Target & renderer | Before | After | Notes |
+| --- | ---: | ---: | --- |
+| Windows native `insurance-atlas` (default) | 472.0 MB WS / 432.4 MB PM | 63.7 MB WS / 50.2 MB PM | Default switched from Vulkan GPU to `CpuRenderer` |
+| Windows native `insurance-atlas` (DX12 GPU) | 531.9 MB WS / 519.7 MB PM | 188.1 MB WS / 182.5 MB PM | `RUSTX_RENDERER=gpu`; remaining ~157 MB is Vello's hardcoded `BufferSizes` |
+| Chrome 1440 × 900 (`http://127.0.0.1:3030`) | 967.1 MB total (382.2 MB GPU) | 702.2 MB total (139.7 MB GPU) | Plain `index.html` measured 734.4 MB total (209.9 MB GPU) in the same isolated profile test |
+
+A side-by-side 1440 × 900 visual audit of the HTML reference vs `examples/insurance-atlas` led to implementing the documented core/engine parity fixes (RGBA colors, directional multi-stop and Canvas gradients, `Primitive::StrokePath` / `StyledText`, `TextEngine::set_default_sans_serif` + synthetic bold, `TextAlign::Left`/`Right`, vertical button centering, `Kind::Button` child composition, `HoverStyle` + `CanvasEvent::Hover`/`Leave` + native/web cursors, upgraded RTL `Widget::Slider`, input placeholders, and root clear-color sync). Re-verification on Windows passed all 84 workspace unit tests + doctest, `npm run format:check`, native CPU and Direct3D 12 `RUSTX_SMOKE_FRAMES=2` runs (`63.5 MB WS / 49.9 MB PM` on default CPU), and a fresh 1440 × 900 headless Chrome side-by-side screenshot check. Remaining longer-term visual/GPU items are tracked in [Insurance Atlas parity gaps](INSURANCE_ATLAS_PARITY_GAPS.md).
 
 ### Runtime and release checks
 

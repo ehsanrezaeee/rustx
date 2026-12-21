@@ -140,6 +140,22 @@ impl TestApp {
         self.update();
     }
 
+    /// Move the pointer to logical viewport coordinates without pressing, updating hover state.
+    pub fn hover_at(&mut self, at: impl Into<Point>) {
+        self.engine.pointer_move(at.into());
+        self.update();
+    }
+
+    /// The stable runtime ID of the currently hovered node, if any.
+    pub fn hovered(&self) -> Option<NodeId> {
+        self.engine.hovered_node()
+    }
+
+    /// The active cursor for the currently hovered node.
+    pub fn cursor(&self) -> rustx_core::Cursor {
+        self.engine.current_cursor()
+    }
+
     /// The stable runtime ID of the focused node, if any.
     pub fn focused(&self) -> Option<NodeId> {
         self.engine.focused_node()

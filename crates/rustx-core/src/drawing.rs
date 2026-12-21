@@ -154,9 +154,31 @@ pub enum Primitive {
         segments: Vec<PathSegment>,
         stroke: Option<(f64, u32)>,
     },
+    StrokePath {
+        segments: Vec<PathSegment>,
+        width: f64,
+        color: u32,
+        round_cap: bool,
+        dash: Option<(f64, f64)>,
+    },
+    GradientPath {
+        segments: Vec<PathSegment>,
+        start: (f64, f64),
+        end: (f64, f64),
+        stops: Vec<(f32, u32)>,
+        stroke: Option<(f64, u32)>,
+    },
     Text {
         text: String,
         size: f32,
+    },
+    StyledText {
+        text: String,
+        size: f32,
+        align: crate::TextAlign,
+        weight: u16,
+        family: Option<String>,
+        shadow: Option<u32>,
     },
     Image {
         key: String,
@@ -186,7 +208,9 @@ impl DrawShape {
                 )
                 .to_path(0.01)
             }
-            Primitive::Path { segments, .. } => {
+            Primitive::Path { segments, .. }
+            | Primitive::StrokePath { segments, .. }
+            | Primitive::GradientPath { segments, .. } => {
                 for p in segments {
                     match *p {
                         PathSegment::Move(x, y) => path.move_to((x, y)),
@@ -213,15 +237,27 @@ impl DrawShape {
     }
     pub fn paint_bounds(&self) -> Bounds {
         let mut b = self.bounds;
-        if let Primitive::Path {
-            stroke: Some((width, _)),
-            ..
-        } = &self.primitive
-        {
-            b.x0 -= width / 2.;
-            b.y0 -= width / 2.;
-            b.x1 += width / 2.;
-            b.y1 += width / 2.;
+        match &self.primitive {
+            Primitive::Path {
+                stroke: Some((width, _)),
+                ..
+            }
+            | Primitive::GradientPath {
+                stroke: Some((width, _)),
+                ..
+            } => {
+                b.x0 -= width / 2.;
+                b.y0 -= width / 2.;
+                b.x1 += width / 2.;
+                b.y1 += width / 2.;
+            }
+            Primitive::StrokePath { width, .. } => {
+                b.x0 -= width / 2.;
+                b.y0 -= width / 2.;
+                b.x1 += width / 2.;
+                b.y1 += width / 2.;
+            }
+            _ => {}
         }
         self.transform.bounds(b)
     }
@@ -297,7 +333,10 @@ impl CanvasScene {
                 return Err("invalid bounds, transform or duplicate drawing ID");
             }
             match &s.primitive {
-                Primitive::Path { segments, stroke } => {
+                Primitive::Path { segments, stroke }
+                | Primitive::GradientPath {
+                    segments, stroke, ..
+                } => {
                     if segments.len() > 4096
                         || stroke.is_some_and(|(w, _)| !w.is_finite() || w < 0.)
                     {
@@ -321,7 +360,31 @@ impl CanvasScene {
                         }
                     }
                 }
-                Primitive::Text { text, size }
+                Primitive::StrokePath {
+                    segments, width, ..
+                } => {
+                    if segments.len() > 4096 || !width.is_finite() || *width < 0. {
+                        return Err("invalid stroke path");
+                    }
+                    for p in segments {
+                        let coords = match p {
+                            PathSegment::Move(x, y) | PathSegment::Line(x, y) => vec![*x, *y],
+                            PathSegment::Quad(a, b, c, d) => vec![*a, *b, *c, *d],
+                            PathSegment::Cubic(a, b, c, d, e, f) => vec![*a, *b, *c, *d, *e, *f],
+                            PathSegment::Close => vec![],
+                        };
+                        if coords.iter().any(|v| !v.is_finite() || v.abs() > 1e12) {
+                            return Err("invalid path coordinate");
+                        }
+                        if coords
+                            .chunks_exact(2)
+                            .any(|p| !s.bounds.contains(p[0], p[1]))
+                        {
+                            return Err("path control point outside declared bounds");
+                        }
+                    }
+                }
+                Primitive::Text { text, size } | Primitive::StyledText { text, size, .. }
                     if text.len() > 8192 || !size.is_finite() || *size < 1. || *size > 256. =>
                 {
                     return Err("invalid drawing text")
@@ -503,22 +566,30 @@ impl CanvasScene {
                 let p = s.transform.inverse_point(x, y)?;
                 let path = s.path();
                 let point = kurbo::Point::new(p.0, p.1);
-                let filled = path.winding(point) != 0;
-                let stroked = if let Primitive::Path {
-                    stroke: Some((width, _)),
-                    ..
-                } = &s.primitive
-                {
-                    kurbo::stroke(
-                        path.iter(),
-                        &Stroke::new(*width),
-                        &StrokeOpts::default(),
-                        0.01,
-                    )
-                    .winding(point)
-                        != 0
-                } else {
-                    false
+                let filled = match &s.primitive {
+                    Primitive::StrokePath { .. } => false,
+                    _ => crate::color_parts(s.fill).3 > 0 && path.winding(point) != 0,
+                };
+                let stroked = match &s.primitive {
+                    Primitive::Path {
+                        stroke: Some((width, _)),
+                        ..
+                    }
+                    | Primitive::GradientPath {
+                        stroke: Some((width, _)),
+                        ..
+                    }
+                    | Primitive::StrokePath { width, .. } => {
+                        kurbo::stroke(
+                            path.iter(),
+                            &Stroke::new(*width),
+                            &StrokeOpts::default(),
+                            0.01,
+                        )
+                        .winding(point)
+                            != 0
+                    }
+                    _ => false,
                 };
                 (filled || stroked).then_some(s.id)
             })
@@ -630,4 +701,6 @@ pub enum CanvasEvent {
     Pan { dx: f64, dy: f64 },
     Zoom { x: f64, y: f64, factor: f64 },
     Pick { x: f64, y: f64 },
+    Hover { x: f64, y: f64 },
+    Leave,
 }

@@ -178,12 +178,23 @@ fn flatten<'a>(n: &'a Snapshot, out: &mut Vec<&'a Snapshot>) {
         out.push(n)
     }
 }
+pub(crate) fn has_element_children(n: &Snapshot) -> bool {
+    if n.children.len() > 1 {
+        return true;
+    }
+    n.children.iter().any(|c| match c.kind {
+        Kind::Fragment => has_element_children(c),
+        Kind::Text => c.style.background.is_some() || c.style.border.is_some(),
+        _ => true,
+    })
+}
 fn children(n: &Snapshot) -> Vec<&Snapshot> {
     let mut out = vec![];
-    if !matches!(
+    let allow_children = !matches!(
         n.kind,
-        Kind::Text | Kind::Button | Kind::Input | Kind::Image | Kind::Canvas
-    ) {
+        Kind::Text | Kind::Input | Kind::Image | Kind::Canvas
+    ) && (n.kind != Kind::Button || has_element_children(n));
+    if allow_children {
         for c in &n.children {
             flatten(c, &mut out)
         }
@@ -328,15 +339,16 @@ impl LayoutEngine {
             },
             ..Default::default()
         };
-        let context =
-            matches!(node.kind, Kind::Text | Kind::Button | Kind::Input).then(|| TextContext {
-                text: node.text_content(),
-                size: s.font_size,
-                align: s.text_align,
-                direction: s.text_direction,
-                typography: TextEngine::node_typography(node),
-                epoch: self.font_epoch,
-            });
+        let context = (matches!(node.kind, Kind::Text | Kind::Input)
+            || (node.kind == Kind::Button && !has_element_children(node)))
+        .then(|| TextContext {
+            text: node.text_content(),
+            size: s.font_size,
+            align: s.text_align,
+            direction: s.text_direction,
+            typography: TextEngine::node_typography(node),
+            epoch: self.font_epoch,
+        });
         let child_ids: Vec<_> = children(node)
             .into_iter()
             .map(|c| {

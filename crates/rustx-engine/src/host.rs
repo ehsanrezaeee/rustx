@@ -63,12 +63,14 @@ impl Software {
         })
     }
     fn draw(&mut self, e: &mut Engine, w: u32, h: u32, dpr: f32) -> Result<(), String> {
+        let clear = e.root_background();
+        let focus = e.focused_node();
+        let hovered = e.hovered_node();
         let Some(root) = &e.boxes else { return Ok(()) };
         self.renderer.sync_images(&e.painter);
-        self.renderer.clear_color = e.layout.theme.background;
-        let focus = e.focused_node();
+        self.renderer.clear_color = clear;
         self.renderer
-            .draw_with_focus(root, &mut e.text, w, h, dpr, focus);
+            .draw_with_state(root, &mut e.text, w, h, dpr, focus, hovered);
         self.renderer.drag_preview(e.drag_preview(), dpr);
         self.surface
             .resize(w.try_into().unwrap(), h.try_into().unwrap())
@@ -323,7 +325,7 @@ impl ApplicationHandler<()> for App {
             self.proxy.clone(),
         ));
         w.set_visible(true);
-        if std::env::var("RUSTX_RENDERER").as_deref() != Ok("cpu") {
+        if std::env::var("RUSTX_RENDERER").as_deref() == Ok("gpu") {
             match pollster::block_on(Gpu::new(w.clone())) {
                 Ok(g) => self.gpu = Some(g),
                 Err(e) => {
@@ -399,7 +401,16 @@ impl ApplicationHandler<()> for App {
                 self.pointer =
                     Point::new(position.x / w.scale_factor(), position.y / w.scale_factor());
                 self.engine.pointer_move(self.pointer);
+                let icon = match self.engine.current_cursor() {
+                    rustx_core::Cursor::Default => winit::window::CursorIcon::Default,
+                    rustx_core::Cursor::Pointer => winit::window::CursorIcon::Pointer,
+                    rustx_core::Cursor::Text => winit::window::CursorIcon::Text,
+                    rustx_core::Cursor::Grab => winit::window::CursorIcon::Grab,
+                    rustx_core::Cursor::Grabbing => winit::window::CursorIcon::Grabbing,
+                };
+                w.set_cursor(icon);
                 if self.engine.runtime.needs_update()
+                    || self.engine.is_dirty()
                     || self.engine.runtime.captured_pointer(0).is_some()
                 {
                     w.request_redraw();

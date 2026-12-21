@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "examples/lab"]
+members = ["crates/*", "examples/lab", "examples/insurance-atlas"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

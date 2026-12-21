@@ -93,21 +93,39 @@ pub fn decorations(b: &BoxNode) -> Vec<(BezPath, u32)> {
         let min = c.min.unwrap_or(0.);
         let max = c.max.unwrap_or(100.).max(min + f64::EPSILON);
         let ratio = value.map_or(0.3, |v| ((v - min) / (max - min)).clamp(0., 1.));
-        let x = b.rect.x0 + 8.;
-        let y = (b.rect.y1 - 6.).max(b.rect.y0);
-        let width = (b.rect.width() - 16.).max(1.);
-        result.push((rounded(Rect::new(x, y, x + width, y + 3.), 0.), 0x52647b));
+        let rtl = b.node.style.text_direction == rustx_core::TextDirection::RightToLeft;
+        let x = b.rect.x0 + 12.;
+        let track_h = 8.;
+        let y = b.rect.y0 + (b.rect.height() - track_h) * 0.5;
+        let width = (b.rect.width() - 24.).max(1.);
+        let track_col = b.node.style.border.map_or(0x334155, |(_, col)| col);
+        let fill_col = b.node.style.color;
+        result.push((
+            rounded(Rect::new(x, y, x + width, y + track_h), 4.),
+            track_col,
+        ));
         if ratio > 0. {
-            result.push((
-                rounded(Rect::new(x, y, x + width * ratio, y + 3.), 0.),
-                0xb5f36b,
-            ));
+            let fill_rect = if rtl {
+                Rect::new(x + width * (1. - ratio), y, x + width, y + track_h)
+            } else {
+                Rect::new(x, y, x + width * ratio, y + track_h)
+            };
+            result.push((rounded(fill_rect, 4.), fill_col));
         }
         if b.node.role == Some("slider") {
-            let at = x + width * ratio;
+            let at = if rtl {
+                x + width * (1. - ratio)
+            } else {
+                x + width * ratio
+            };
+            let cy = y + track_h * 0.5;
             result.push((
-                rounded(Rect::new(at - 4., y - 4., at + 4., y + 7.), 0.),
-                0xf1f5ff,
+                rounded(Rect::new(at - 10., cy - 10., at + 10., cy + 10.), 10.),
+                fill_col,
+            ));
+            result.push((
+                rounded(Rect::new(at - 7., cy - 7., at + 7., cy + 7.), 7.),
+                0xFFFFFF,
             ));
         }
     }

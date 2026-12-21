@@ -1,0 +1,2665 @@
+use crate::charts::{
+    auth_wave_scene, icon_scene, polar_authority_scene, ring_gauge_scene, three_seg_donut_scene,
+    DockIcon,
+};
+use crate::data::{
+    build_csv, find_province, fmt_int_fa, fmt_num, fmt_short, province_list, to_fa, AuthViewMode,
+    MapLens, Palette, RecDistMode, RecSortKey, TimeRange, ViewTab, AUTHORITIES, BRANCHES,
+    IRAN_DATA, MONTHLY_AUTH, REC_AMOUNTS, REC_ARTICLES,
+};
+use crate::svg_map::{build_iran_map_scene, province_id_from_shape};
+use rustx::drawing::{Camera, CanvasEvent};
+use rustx::prelude::*;
+
+fn rtl_text(size: f32, color: u32, weight: u16) -> Style {
+    Style::column()
+        .font_family("Vazirmatn")
+        .font_size(size)
+        .font_weight(weight)
+        .color(color)
+        .text_direction(TextDirection::RightToLeft)
+        .text_align(TextAlign::Right)
+}
+
+fn rtl_center(size: f32, color: u32, weight: u16) -> Style {
+    Style::column()
+        .font_family("Vazirmatn")
+        .font_size(size)
+        .font_weight(weight)
+        .color(color)
+        .text_direction(TextDirection::RightToLeft)
+        .text_align(TextAlign::Center)
+        .align(Align::Center)
+        .justify(Justify::Center)
+}
+
+fn glass_panel(p: Palette, pad: f32) -> Style {
+    Style::column()
+        .padding(pad)
+        .gap(12.)
+        .radius(20.)
+        .background(p.glass)
+        .border(1., p.border)
+        .color(p.txt1)
+        .shadow(p.shadow_float, 16., (0., 10.))
+}
+
+fn seg_pill_btn(p: Palette, active: bool) -> Style {
+    let base = Style::row()
+        .padding_edges(Insets::new(6., 12., 6., 12.))
+        .radius(9.)
+        .font_family("Vazirmatn")
+        .font_size(11.8)
+        .font_weight(600)
+        .text_direction(TextDirection::RightToLeft)
+        .text_align(TextAlign::Center)
+        .cursor(Cursor::Pointer);
+    if active {
+        base.gradient_linear(135., vec![(0., 0x0891B2), (1., 0x0D9488)])
+            .color(0xFFFFFF)
+            .shadow(rgba(0x0891B2, 100), 10., (0., 3.))
+    } else {
+        base.color(p.txt2).hover(HoverStyle {
+            color: Some(p.txt1),
+            background: Some(p.glass_hover),
+            ..Default::default()
+        })
+    }
+}
+
+fn delta_badge(p: Palette, text: String, up: bool) -> View {
+    let (bg, fg) = if up {
+        (p.emerald_dim, p.emerald)
+    } else {
+        (p.rose_dim, p.rose)
+    };
+    Node::text(text).style(
+        Style::column()
+            .padding_edges(Insets::new(2., 8., 2., 8.))
+            .radius(999.)
+            .background(bg)
+            .color(fg)
+            .font_family("Vazirmatn")
+            .font_size(10.0)
+            .font_weight(700)
+            .text_direction(TextDirection::RightToLeft)
+            .text_align(TextAlign::Center),
+    )
+}
+
+fn progress_bar(p: Palette, pct: f32, start: u32, end: u32, height: f32) -> View {
+    let w = pct.clamp(2.0, 100.0);
+    Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .width_percent(100.)
+                .height(height)
+                .radius(999.)
+                .background(p.bg1)
+                .clip(),
+        )
+        .children(vec![Node::new(Kind::Div).style(
+            Style::column()
+                .width_percent(w)
+                .height(height)
+                .radius(999.)
+                .gradient_linear(90., vec![(0., start), (1., end)]),
+        )])
+}
+
+fn icon_canvas(icon: DockIcon, size: f32, color: u32) -> View {
+    Node::widget(Widget::Canvas)
+        .drawing(icon_scene(icon, f64::from(size), color))
+        .style(Style::column().width(size).height(size))
+}
+
+#[derive(Clone)]
+struct AtlasState {
+    view: Signal<ViewTab>,
+    dark: Signal<bool>,
+    dock_tip: Signal<Option<(&'static str, f32)>>,
+    ov_range: Signal<TimeRange>,
+    map_lens: Signal<MapLens>,
+    selected_prov: Signal<String>,
+    hovered_prov: Signal<Option<(&'static str, f32, f32)>>,
+    map_camera: Signal<Camera>,
+    auth_range: Signal<TimeRange>,
+    auth_branch: Signal<Option<&'static str>>,
+    auth_mode: Signal<AuthViewMode>,
+    auth_query: Signal<String>,
+    auth_month: Signal<Option<usize>>,
+    auth_authority: Signal<Option<&'static str>>,
+    rec_range: Signal<TimeRange>,
+    rec_sim_pct: Signal<i64>,
+    rec_art: Signal<&'static str>,
+    rec_dist: Signal<RecDistMode>,
+    rec_query: Signal<String>,
+    rec_sort: Signal<RecSortKey>,
+    rec_asc: Signal<bool>,
+    cmd_open: OverlayState,
+    toast: Signal<Option<String>>,
+}
+
+fn default_map_camera() -> Camera {
+    // Centers the 665x675 Iran SVG nicely inside the desktop map stage
+    Camera {
+        x: -174.0,
+        y: -10.0,
+        zoom: 0.84,
+    }
+}
+
+fn trigger_export(cx: &Scope, st: &AtlasState) {
+    let csv = build_csv();
+    let tab_name = match st.view.get() {
+        ViewTab::Overview => "overview",
+        ViewTab::Authenticity => "authenticity",
+        ViewTab::Recovery => "recovery",
+    };
+    let toast_sig = st.toast.clone();
+    if let Some(svc) = cx.context::<ServiceClient>() {
+        let _ = svc.call(
+            cx,
+            ServiceOperation::FileDownload {
+                name: format!("atlas-{tab_name}.csv"),
+                mime: "text/csv;charset=utf-8".into(),
+                bytes: csv.into_bytes(),
+            },
+            move |res| {
+                let msg = if res.is_ok() {
+                    "✓ فایل خروجی CSV با موفقیت دانلود شد"
+                } else {
+                    "✓ خروجی CSV آماده شد (نسخه دسکتاپ)"
+                };
+                let _ = toast_sig.set(Some(msg.into()));
+            },
+        );
+    } else {
+        let _ = st.toast.set(Some("✓ فایل خروجی CSV آماده شد".into()));
+    }
+}
+
+fn range_pills(p: Palette, current: TimeRange, target: Signal<TimeRange>) -> View {
+    let mut buttons = Vec::new();
+    for r in TimeRange::ALL.into_iter().rev() {
+        let sig = target.clone();
+        buttons.push(
+            Node::widget(Widget::Button)
+                .value(r.label())
+                .style(seg_pill_btn(p, current == r))
+                .on_click(move |_| {
+                    let _ = sig.set(r);
+                }),
+        );
+    }
+    Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(3.)
+                .padding(3.)
+                .radius(12.)
+                .background(p.bg1)
+                .border(1., p.border),
+        )
+        .children(buttons)
+}
+
+fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
+    let cur = st.view.get();
+    let dock_btn =
+        |id: &str, label: &'static str, icon: DockIcon, target: ViewTab, tip_y: f32| -> View {
+            let active = cur == target;
+            let view_sig = st.view.clone();
+            let tip_enter = st.dock_tip.clone();
+            let tip_leave = st.dock_tip.clone();
+            let icon_color = if active { p.cyan } else { p.txt2 };
+            let mut style = Style::column()
+                .width(48.)
+                .height(48.)
+                .radius(15.)
+                .padding(0.)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .cursor(Cursor::Pointer);
+            if active {
+                style = style.background(p.cyan_dim).border(1., p.border_hi).shadow(
+                    p.shadow_glow,
+                    14.,
+                    (0., 0.),
+                );
+            } else {
+                style = style.hover(HoverStyle {
+                    background: Some(p.glass_hover),
+                    border: Some((1., p.border)),
+                    translate: Some((-2., 0.)),
+                    ..Default::default()
+                });
+            }
+
+            let mut row_children = vec![Node::widget(Widget::Button)
+                .id(id)
+                .label(label)
+                .style(style)
+                .on_click(move |_| {
+                    let _ = view_sig.set(target);
+                })
+                .on_event(EventKind::PointerEnter, move |_| {
+                    let _ = tip_enter.set(Some((label, tip_y)));
+                })
+                .on_event(EventKind::PointerLeave, move |_| {
+                    let _ = tip_leave.set(None);
+                })
+                .children(vec![icon_canvas(icon, 21., icon_color)])];
+
+            if active {
+                row_children.push(
+                    Node::new(Kind::Div).style(
+                        Style::column()
+                            .absolute()
+                            .right(Length::Px(-12.))
+                            .top(Length::Px(13.))
+                            .width(4.)
+                            .height(22.)
+                            .radius(4.)
+                            .background(p.cyan)
+                            .shadow(p.shadow_glow, 10., (0., 0.)),
+                    ),
+                );
+            }
+
+            Node::new(Kind::Div)
+                .style(Style::row().align(Align::Center).justify(Justify::Center))
+                .children(row_children)
+        };
+
+    let mini_btn = |id: &str,
+                    label: &'static str,
+                    icon: DockIcon,
+                    tip_y: f32,
+                    on_click: Box<dyn Fn(ClickEvent)>|
+     -> View {
+        let tip_enter = st.dock_tip.clone();
+        let tip_leave = st.dock_tip.clone();
+        Node::widget(Widget::Button)
+            .id(id)
+            .label(label)
+            .style(
+                Style::column()
+                    .width(40.)
+                    .height(40.)
+                    .radius(12.)
+                    .padding(0.)
+                    .background(p.bg1)
+                    .border(1., p.border)
+                    .align(Align::Center)
+                    .justify(Justify::Center)
+                    .cursor(Cursor::Pointer)
+                    .hover(HoverStyle {
+                        border: Some((1., p.cyan)),
+                        background: Some(p.glass_hover),
+                        ..Default::default()
+                    }),
+            )
+            .on_click(move |e| on_click(e))
+            .on_event(EventKind::PointerEnter, move |_| {
+                let _ = tip_enter.set(Some((label, tip_y)));
+            })
+            .on_event(EventKind::PointerLeave, move |_| {
+                let _ = tip_leave.set(None);
+            })
+            .children(vec![icon_canvas(icon, 17., p.txt2)])
+    };
+
+    let brand_view = st.view.clone();
+    let brand = Node::widget(Widget::Button)
+        .id("dock-logo")
+        .label("اطلس هوشمند بیمه")
+        .style(
+            Style::column()
+                .width(44.)
+                .height(44.)
+                .radius(14.)
+                .padding(0.)
+                .gradient_linear(135., vec![(0., 0x06B6D4), (0.55, 0x3B82F6), (1., 0x8B5CF6)])
+                .shadow(rgba(0x06B6D4, 128), 16., (0., 6.))
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .cursor(Cursor::Pointer),
+        )
+        .on_click(move |_| {
+            let _ = brand_view.set(ViewTab::Overview);
+        })
+        .children(vec![icon_canvas(DockIcon::Layers, 22., 0xFFFFFF)]);
+
+    let nav = Node::new(Kind::Div)
+        .style(Style::column().gap(10.).align(Align::Center))
+        .children(vec![
+            dock_btn(
+                "nav-overview",
+                "در یک نگاه (نقشه فضایی)",
+                DockIcon::Overview,
+                ViewTab::Overview,
+                325.,
+            ),
+            dock_btn(
+                "nav-authenticity",
+                "اصالت بیمه‌نامه",
+                DockIcon::ShieldCheck,
+                ViewTab::Authenticity,
+                383.,
+            ),
+            dock_btn(
+                "nav-recovery",
+                "بازیافت و شبیه‌ساز",
+                DockIcon::Recovery,
+                ViewTab::Recovery,
+                441.,
+            ),
+        ]);
+
+    let cmd_open = st.cmd_open.clone();
+    let export_cx = cx.clone();
+    let export_st = st.clone();
+    let dark_sig = st.dark.clone();
+    let theme_icon = if p.dark {
+        DockIcon::Sun
+    } else {
+        DockIcon::Moon
+    };
+
+    let footer = Node::new(Kind::Div)
+        .style(Style::column().gap(8.).align(Align::Center))
+        .children(vec![
+            mini_btn(
+                "dock-search",
+                "جستجوی سریع (Ctrl+K)",
+                DockIcon::Search,
+                688.,
+                Box::new(move |_| cmd_open.show()),
+            ),
+            mini_btn(
+                "dock-export",
+                "دانلود خروجی CSV",
+                DockIcon::Download,
+                736.,
+                Box::new(move |_| trigger_export(&export_cx, &export_st)),
+            ),
+            mini_btn(
+                "dock-theme",
+                "تغییر تم شب / روز",
+                theme_icon,
+                784.,
+                Box::new(move |_| {
+                    let _ = dark_sig.update(|d| *d = !*d);
+                }),
+            ),
+        ]);
+
+    let mut dock_children = vec![brand, nav, footer];
+    if let Some((tip_text, tip_y)) = st.dock_tip.get() {
+        dock_children.push(
+            Node::text(tip_text).style(
+                Style::column()
+                    .absolute()
+                    .right(Length::Px(84.))
+                    .top(Length::Px(tip_y))
+                    .z_index(90)
+                    .padding_edges(Insets::new(6., 12., 6., 12.))
+                    .radius(10.)
+                    .background(p.glass_strong)
+                    .border(1., p.border_hi)
+                    .color(p.txt1)
+                    .font_family("Vazirmatn")
+                    .font_size(12.0)
+                    .font_weight(700)
+                    .text_direction(TextDirection::RightToLeft)
+                    .shadow(p.shadow_float, 14., (0., 6.)),
+            ),
+        );
+    }
+
+    Node::new(Kind::Div)
+        .id("dock-rail")
+        .style(
+            Style::column()
+                .width(72.)
+                .min_height(845.)
+                .padding_edges(Insets::new(14., 0., 14., 0.))
+                .radius(22.)
+                .background(p.glass_strong)
+                .border(1., p.border)
+                .shadow(p.shadow_float, 18., (0., 10.))
+                .align(Align::Center)
+                .justify(Justify::SpaceBetween),
+        )
+        .children(dock_children)
+}
+
+fn render_overview(st: &AtlasState, p: Palette) -> View {
+    let range = st.ov_range.get();
+    let f = range.factor();
+    let def = range.is_default();
+    let lens = st.map_lens.get();
+    let prov_id = st.selected_prov.get();
+    let hov_info = st.hovered_prov.get();
+    let hov_id = hov_info.map(|(id, _, _)| id);
+    let src = find_province(&prov_id);
+    let sc = |v: i64| -> i64 {
+        if def {
+            v
+        } else {
+            ((v as f64) * f).round().max(1.0) as i64
+        }
+    };
+
+    // 5 KPI chips (right-to-left visual order, right-aligned values, hover border + lift)
+    let kpi_chip = |title: &str, val: String, delta: &str, up: bool| -> View {
+        Node::new(Kind::Div)
+            .style(
+                Style::column()
+                    .grow(1.)
+                    .padding_edges(Insets::new(10., 12., 10., 12.))
+                    .gap(4.)
+                    .radius(14.)
+                    .background(p.glass)
+                    .border(1., p.border)
+                    .hover(HoverStyle {
+                        border: Some((1., p.border_hi)),
+                        translate: Some((0., -2.)),
+                        ..Default::default()
+                    }),
+            )
+            .children(vec![
+                Node::new(Kind::Div)
+                    .style(
+                        Style::row()
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Center),
+                    )
+                    .children(vec![
+                        delta_badge(p, delta.into(), up),
+                        Node::text(title).style(rtl_text(10.8, p.txt2, 500)),
+                    ]),
+                Node::text(val).style(rtl_text(15.5, p.txt1, 800)),
+            ])
+    };
+
+    let ov_reg = to_fa(&(if def { 600 } else { (600.0 * f).round() as i64 }).to_string());
+    let ov_pnd = to_fa(
+        &(if def {
+            45
+        } else {
+            (45.0 * f).round().max(4.0) as i64
+        })
+        .to_string(),
+    );
+    let ov_paid = format!("{} ریال", fmt_short(400e6 * f));
+    let ov_time = format!(
+        "{} ماه",
+        to_fa(
+            &(if def {
+                4
+            } else {
+                (4.0 - (1.0 - f) * 1.5).round().max(1.0) as i64
+            })
+            .to_string()
+        )
+    );
+    let ov_rec = format!("{} ریال", fmt_short(3e6 * f));
+
+    let kpi_strip = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(8.)
+                .padding_edges(Insets::new(0., 20., 0., 20.)),
+        )
+        .children(vec![
+            kpi_chip("مشمول بازیافت", ov_rec, "↑ ۰.۷٪", true),
+            kpi_chip("زمان رسیدگی", ov_time, "↓ ۰.۷٪", false),
+            kpi_chip("کل پرداختی", ov_paid, "↓ ۰.۷٪", false),
+            kpi_chip("معوق", ov_pnd, "↓ ۰.۷٪", false),
+            kpi_chip("پرونده ثبت‌شده", ov_reg, "↑ ۰.۷٪", true),
+        ]);
+
+    // Map top HUD with real composed Ctrl K Search Pill Button
+    let cmd_open = st.cmd_open.clone();
+    let search_trigger = Node::widget(Widget::Button)
+        .id("map-cmd-trigger")
+        .label("جستجوی سریع استان")
+        .style(
+            Style::row()
+                .height(38.)
+                .padding_edges(Insets::new(0., 14., 0., 14.))
+                .gap(10.)
+                .radius(12.)
+                .background(p.glass)
+                .border(1., p.border)
+                .align(Align::Center)
+                .cursor(Cursor::Pointer)
+                .hover(HoverStyle {
+                    border: Some((1., p.cyan)),
+                    background: Some(p.glass_hover),
+                    ..Default::default()
+                }),
+        )
+        .on_click(move |_| cmd_open.show())
+        .children(vec![
+            Node::text("Ctrl K").style(
+                Style::column()
+                    .padding_edges(Insets::new(2., 7., 2., 7.))
+                    .radius(6.)
+                    .background(p.bg2)
+                    .border(1., p.border)
+                    .color(p.txt2)
+                    .font_size(10.0)
+                    .font_weight(600),
+            ),
+            Node::text("جستجوی سریع استان...").style(rtl_text(12.0, p.txt2, 500)),
+        ]);
+
+    let map_hud_top = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .justify(Justify::SpaceBetween)
+                .align(Align::Center)
+                .padding_edges(Insets::new(16., 20., 10., 20.))
+                .wrap()
+                .gap(10.),
+        )
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(Style::row().gap(8.).align(Align::Center).wrap())
+                .children(vec![
+                    range_pills(p, range, st.ov_range.clone()),
+                    search_trigger,
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().gap(8.).align(Align::Center))
+                .children(vec![
+                    delta_badge(p, "● پایش فعال".into(), true),
+                    Node::text("اطلس زنده پرونده‌های ایران").style(rtl_text(18.5, p.txt1, 800)),
+                ]),
+        ]);
+
+    // Interactive 31-Province Iran Map Canvas with Hover Tooltip
+    let map_scene = build_iran_map_scene(p, lens, &prov_id, hov_id);
+    let cam = st.map_camera.get();
+    let pick_scene = map_scene.clone();
+    let pick_cam = st.map_camera.clone();
+    let pick_prov = st.selected_prov.clone();
+    let hov_prov = st.hovered_prov.clone();
+
+    let map_canvas = Node::widget(Widget::Canvas)
+        .drawing(map_scene)
+        .id("iran-map-canvas")
+        .label("نقشه تعاملی ۳۱ استان ایران")
+        .camera(cam)
+        .style(
+            Style::column()
+                .width_percent(100.)
+                .height(585.)
+                .radius(16.)
+                .cursor(Cursor::Grab)
+                .clip(),
+        )
+        .on_canvas(move |ev| match ev {
+            CanvasEvent::Pick { x, y } => {
+                if let Some(shape_id) = pick_scene.hit(pick_cam.get(), x, y) {
+                    if let Some(pid) = province_id_from_shape(shape_id) {
+                        let cur = pick_prov.get();
+                        let next = if cur == pid {
+                            "all".to_owned()
+                        } else {
+                            pid.to_owned()
+                        };
+                        let _ = pick_prov.set(next);
+                    }
+                }
+            }
+            CanvasEvent::Hover { x, y } => {
+                let hit_pid = pick_scene
+                    .hit(pick_cam.get(), x, y)
+                    .and_then(province_id_from_shape);
+                let next = hit_pid.map(|pid| (pid, x as f32, y as f32));
+                let cur = hov_prov.get();
+                let changed = match (cur, next) {
+                    (Some((a, ax, ay)), Some((b, bx, by))) => {
+                        a != b || (ax - bx).abs() > 4. || (ay - by).abs() > 4.
+                    }
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    let _ = hov_prov.set(next);
+                }
+            }
+            CanvasEvent::Leave => {
+                if hov_prov.get().is_some() {
+                    let _ = hov_prov.set(None);
+                }
+            }
+            CanvasEvent::Pan { dx, dy } => {
+                let _ = pick_cam.update(|c| c.pan(dx, dy));
+            }
+            CanvasEvent::Zoom { x, y, factor } => {
+                let _ = pick_cam.update(|c| {
+                    c.zoom_at(x, y, factor);
+                    c.zoom = c.zoom.clamp(0.55, 1.8);
+                });
+            }
+        });
+
+    // Floating Spatial Tooltip on Province Hover
+    let mut map_stage_children = vec![map_canvas];
+    if let Some((hpid, hx, hy)) = hov_info {
+        let hm = find_province(hpid);
+        let hcases = ((hm.cases as f64) * f).round().max(1.0) as i64;
+        let tx = (hx + 16.).clamp(12., 660.);
+        let ty = (hy - 86.).clamp(12., 420.);
+        map_stage_children.push(
+            Node::new(Kind::Div)
+                .id("map-hover-tooltip")
+                .style(
+                    Style::column()
+                        .absolute()
+                        .left(Length::Px(tx))
+                        .top(Length::Px(ty))
+                        .z_index(60)
+                        .min_width(180.)
+                        .padding_edges(Insets::new(11., 14., 11., 14.))
+                        .gap(4.)
+                        .radius(14.)
+                        .background(p.glass_strong)
+                        .border(1., p.border_hi)
+                        .shadow(p.shadow_float, 16., (0., 8.)),
+                )
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(
+                            Style::row()
+                                .justify(Justify::SpaceBetween)
+                                .align(Align::Center),
+                        )
+                        .children(vec![
+                            Node::text(format!("{}٪", to_fa(&hm.share.to_string())))
+                                .style(rtl_text(11.0, p.cyan, 800)),
+                            Node::text(hm.fa).style(rtl_text(13.5, p.txt1, 800)),
+                        ]),
+                    Node::text(format!("تعداد پرونده: {}", to_fa(&hcases.to_string())))
+                        .style(rtl_text(11.5, p.txt2, 600)),
+                    Node::text("کلیک برای تحلیل کامل استان").style(rtl_text(10.5, p.txt3, 400)),
+                ]),
+        );
+    }
+
+    let map_stage = Node::new(Kind::Div)
+        .style(
+            Style::column()
+                .width_percent(100.)
+                .padding_edges(Insets::new(0., 16., 0., 16.)),
+        )
+        .children(map_stage_children);
+
+    // Bottom HUD: lens pills + 5-stop heat scale + zoom controls
+    let mut lens_btns = Vec::new();
+    for l in MapLens::ALL.into_iter().rev() {
+        let sig = st.map_lens.clone();
+        lens_btns.push(
+            Node::widget(Widget::Button)
+                .value(l.label())
+                .style(seg_pill_btn(p, lens == l))
+                .on_click(move |_| {
+                    let _ = sig.set(l);
+                }),
+        );
+    }
+    let lens_bar = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(3.)
+                .padding(3.)
+                .radius(12.)
+                .background(p.glass_strong)
+                .border(1., p.border),
+        )
+        .children(lens_btns);
+
+    let z_in_cam = st.map_camera.clone();
+    let z_out_cam = st.map_camera.clone();
+    let z_reset_cam = st.map_camera.clone();
+    let z_reset_prov = st.selected_prov.clone();
+    let z_btn_style = Style::column()
+        .width(30.)
+        .height(30.)
+        .padding(0.)
+        .radius(8.)
+        .color(p.txt2)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .font_size(14.)
+        .font_weight(700)
+        .text_align(TextAlign::Center)
+        .cursor(Cursor::Pointer)
+        .hover(HoverStyle {
+            background: Some(p.cyan_dim),
+            color: Some(p.cyan),
+            ..Default::default()
+        });
+
+    let zoom_bar = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(2.)
+                .padding(3.)
+                .radius(12.)
+                .background(p.glass_strong)
+                .border(1., p.border),
+        )
+        .children(vec![
+            Node::widget(Widget::Button)
+                .id("map-zoom-reset")
+                .label("بازنشانی")
+                .value("↺")
+                .style(z_btn_style.clone())
+                .on_click(move |_| {
+                    let _ = z_reset_cam.set(default_map_camera());
+                    let _ = z_reset_prov.set("all".into());
+                }),
+            Node::widget(Widget::Button)
+                .id("map-zoom-out")
+                .label("کوچک‌نمایی")
+                .value("−")
+                .style(z_btn_style.clone())
+                .on_click(move |_| {
+                    let _ = z_out_cam.update(|c| c.zoom = (c.zoom - 0.14).max(0.55));
+                }),
+            Node::widget(Widget::Button)
+                .id("map-zoom-in")
+                .label("بزرگ‌نمایی")
+                .value("+")
+                .style(z_btn_style)
+                .on_click(move |_| {
+                    let _ = z_in_cam.update(|c| c.zoom = (c.zoom + 0.14).min(1.6));
+                }),
+        ]);
+
+    let heat_stops = if p.dark {
+        vec![
+            (0.0, 0x334155),
+            (0.25, 0xFB7185),
+            (0.5, 0xF43F5E),
+            (0.75, 0xB91C1C),
+            (1.0, 0x580607),
+        ]
+    } else {
+        vec![
+            (0.0, 0xFDF5F5),
+            (0.25, 0xF9B1AB),
+            (0.5, 0xEF4B3F),
+            (0.75, 0xD31A12),
+            (1.0, 0x580607),
+        ]
+    };
+
+    let heat_legend = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(8.)
+                .align(Align::Center)
+                .padding_edges(Insets::new(7., 12., 7., 12.))
+                .radius(12.)
+                .background(p.glass_strong)
+                .border(1., p.border),
+        )
+        .children(vec![
+            Node::text("بیشترین").style(rtl_text(10.5, p.txt2, 500)),
+            Node::new(Kind::Div).style(
+                Style::column()
+                    .width(96.)
+                    .height(8.)
+                    .radius(999.)
+                    .gradient_linear(270., heat_stops),
+            ),
+            Node::text("کمترین").style(rtl_text(10.5, p.txt2, 500)),
+        ]);
+
+    let map_hud_bottom = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .justify(Justify::SpaceBetween)
+                .align(Align::Center)
+                .padding_edges(Insets::new(10., 20., 16., 20.))
+                .wrap()
+                .gap(8.),
+        )
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(Style::row().gap(8.).align(Align::Center))
+                .children(vec![zoom_bar, heat_legend]),
+            lens_bar,
+        ]);
+
+    let map_card = Node::new(Kind::Div)
+        .style(
+            Style::column()
+                .grow(1.)
+                .min_height(845.)
+                .gap(8.)
+                .radius(24.)
+                .background(p.bg1)
+                .border(1., p.border)
+                .shadow(p.shadow_float, 18., (0., 10.))
+                .justify(Justify::SpaceBetween),
+        )
+        .children(vec![map_hud_top, kpi_strip, map_stage, map_hud_bottom]);
+
+    // ================= LEFT INTELLIGENCE INSPECTOR =================
+    let pnd = sc(src.pending);
+    let adv = sc(src.advance);
+    let oth = sc(src.other);
+    let tot = (pnd + adv + oth).max(1);
+    let p1 = (pnd as f64 / tot as f64) * 100.0;
+    let p2 = (adv as f64 / tot as f64) * 100.0;
+    let p3 = (oth as f64 / tot as f64) * 100.0;
+
+    let reset_prov_sig = st.selected_prov.clone();
+    let mut insp_top_children = Vec::new();
+    if prov_id != "all" {
+        insp_top_children.push(
+            Node::widget(Widget::Button)
+                .id("insp-reset")
+                .value("کل کشور ✕")
+                .style(
+                    Style::row()
+                        .padding_edges(Insets::new(5., 10., 5., 10.))
+                        .radius(999.)
+                        .background(p.cyan_dim)
+                        .border(1., p.border_hi)
+                        .color(p.cyan)
+                        .font_family("Vazirmatn")
+                        .font_size(11.0)
+                        .font_weight(700)
+                        .text_direction(TextDirection::RightToLeft)
+                        .cursor(Cursor::Pointer),
+                )
+                .on_click(move |_| {
+                    let _ = reset_prov_sig.set("all".into());
+                }),
+        );
+    } else {
+        insp_top_children.push(Node::new(Kind::Div).style(Style::column().width(1.)));
+    }
+    let sub_text = if prov_id == "all" {
+        "پایش تجمیعی ۳۱ استان ایران".to_owned()
+    } else {
+        format!("تحلیل اختصاصی استان {}", src.fa)
+    };
+    insp_top_children.push(
+        Node::new(Kind::Div)
+            .style(Style::column().gap(2.).align(Align::End))
+            .children(vec![
+                Node::text(src.fa)
+                    .id("insp-name")
+                    .style(rtl_text(20.0, p.txt1, 800)),
+                Node::text(sub_text).style(rtl_text(11.5, p.txt2, 400)),
+            ]),
+    );
+
+    let share_gauge = Node::widget(Widget::Canvas)
+        .drawing(ring_gauge_scene(
+            66.0,
+            src.share as f64,
+            p.cyan,
+            p.border,
+            &format!("{}٪", to_fa(&src.share.to_string())),
+            p.txt1,
+            13.0,
+        ))
+        .style(Style::column().width(66.).height(66.));
+
+    let status_donut = Node::widget(Widget::Canvas)
+        .drawing(three_seg_donut_scene(
+            66.0,
+            p1,
+            p2,
+            p3,
+            p.border,
+            &to_fa(&tot.to_string()),
+            p.txt1,
+        ))
+        .style(Style::column().width(66.).height(66.));
+
+    let gauge_card = |canvas: View, k: &str, v: String, v_color: u32| -> View {
+        Node::new(Kind::Div)
+            .style(
+                Style::row()
+                    .grow(1.)
+                    .padding(11.)
+                    .gap(8.)
+                    .radius(15.)
+                    .background(p.bg1)
+                    .border(1., p.border)
+                    .align(Align::Center)
+                    .justify(Justify::SpaceBetween),
+            )
+            .children(vec![
+                Node::new(Kind::Div)
+                    .style(Style::column().gap(2.).align(Align::End).grow(1.))
+                    .children(vec![
+                        Node::text(k).style(rtl_text(10.8, p.txt2, 500)),
+                        Node::text(v).style(rtl_text(13.2, v_color, 800)),
+                    ]),
+                canvas,
+            ])
+    };
+
+    let hi_stat = |k: &str, v: &str| -> View {
+        Node::new(Kind::Div)
+            .style(
+                Style::column()
+                    .grow(1.)
+                    .padding_edges(Insets::new(9., 12., 9., 12.))
+                    .gap(2.)
+                    .radius(12.)
+                    .background(p.bg1)
+                    .border(1., p.border),
+            )
+            .children(vec![
+                Node::text(k).style(rtl_text(10.8, p.txt2, 500)),
+                Node::text(v).style(rtl_text(13.0, p.cyan, 800)),
+            ])
+    };
+
+    let inspector_hero = Node::new(Kind::Div)
+        .style(glass_panel(p, 18.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Start),
+                )
+                .children(insp_top_children),
+            Node::new(Kind::Div)
+                .style(Style::row().gap(10.))
+                .children(vec![
+                    gauge_card(
+                        status_donut,
+                        "وضعیت فعال",
+                        format!("{} رسیدگی", src.duration),
+                        p.emerald,
+                    ),
+                    gauge_card(
+                        share_gauge,
+                        "سهم از کشور",
+                        format!("{} پرونده", to_fa(&sc(src.cases).to_string())),
+                        p.txt1,
+                    ),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().gap(10.))
+                .children(vec![
+                    hi_stat("بیشترین نوع حواله", src.pay_type),
+                    hi_stat("مهمترین علت حادثه", src.cause),
+                ]),
+        ]);
+
+    // Status breakdown bars
+    let st_row = |label: &str, val: i64, pct: f64, c1: u32, c2: u32| -> View {
+        Node::new(Kind::Div)
+            .style(Style::column().gap(5.))
+            .children(vec![
+                Node::new(Kind::Div)
+                    .style(Style::row().justify(Justify::SpaceBetween))
+                    .children(vec![
+                        Node::text(to_fa(&val.to_string())).style(rtl_text(12.0, p.txt1, 800)),
+                        Node::text(label).style(rtl_text(12.0, p.txt2, 600)),
+                    ]),
+                progress_bar(p, pct as f32, c1, c2, 7.),
+            ])
+    };
+
+    let status_bars = Node::new(Kind::Div)
+        .style(glass_panel(p, 16.))
+        .children(vec![
+            st_row("معوق", pnd, p1, 0x8B5CF6, 0xA78BFA),
+            st_row("علی‌الحساب", adv, p2, 0x10B981, 0x34D399),
+            st_row("سایر", oth, p3, 0xF59E0B, 0xFBBF24),
+        ]);
+
+    // 4 Deep-Dive Cards with interactive hover glow
+    let dive_card = |title: &str,
+                     arrow: bool,
+                     k1: &str,
+                     v1: String,
+                     k2: &str,
+                     v2: String,
+                     goto: Option<ViewTab>|
+     -> View {
+        let content = vec![
+            Node::new(Kind::Div)
+                .style(Style::row().justify(Justify::SpaceBetween))
+                .children(vec![
+                    Node::text(if arrow { "←" } else { "" }).style(rtl_text(12.0, p.cyan, 800)),
+                    Node::text(title).style(rtl_text(12.0, p.cyan, 800)),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().justify(Justify::SpaceBetween))
+                .children(vec![
+                    Node::text(v1).style(rtl_text(11.5, p.txt1, 700)),
+                    Node::text(k1).style(rtl_text(11.2, p.txt2, 400)),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().justify(Justify::SpaceBetween))
+                .children(vec![
+                    Node::text(v2).style(rtl_text(11.5, p.txt1, 700)),
+                    Node::text(k2).style(rtl_text(11.2, p.txt2, 400)),
+                ]),
+        ];
+        let base_style = Style::column()
+            .grow(1.)
+            .padding(14.)
+            .gap(6.)
+            .radius(16.)
+            .background(p.glass)
+            .border(1., p.border)
+            .shadow(p.shadow_float, 14., (0., 6.));
+        if let Some(tab) = goto {
+            let v_sig = st.view.clone();
+            Node::new(Kind::Div)
+                .role("button")
+                .style(base_style.cursor(Cursor::Pointer).hover(HoverStyle {
+                    border: Some((1., p.cyan)),
+                    translate: Some((0., -2.)),
+                    shadow: Some(Shadow {
+                        color: p.shadow_glow,
+                        blur: 14.,
+                        offset: (0., 0.),
+                    }),
+                    ..Default::default()
+                }))
+                .children(content)
+                .on_click(move |_| {
+                    let _ = v_sig.set(tab);
+                })
+        } else {
+            Node::new(Kind::Div).style(base_style).children(content)
+        }
+    };
+
+    let deep_dive = Node::new(Kind::Div)
+        .style(Style::column().gap(10.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(Style::row().gap(10.))
+                .children(vec![
+                    dive_card(
+                        "ارزیابان",
+                        false,
+                        "بررسی شده",
+                        to_fa(&sc(src.assessed).to_string()),
+                        "بیشترین",
+                        src.assessor_top.into(),
+                        None,
+                    ),
+                    dive_card(
+                        "اصالت بیمه‌نامه",
+                        true,
+                        "صادر شده",
+                        to_fa(&sc(src.auth_issued).to_string()),
+                        "مرجع برتر",
+                        src.auth_top.into(),
+                        Some(ViewTab::Authenticity),
+                    ),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().gap(10.))
+                .children(vec![
+                    dive_card(
+                        "بازیافت",
+                        true,
+                        "قابل بازیافت",
+                        format!("{} ریال", fmt_short(src.recoverable * f)),
+                        "باقیمانده",
+                        format!("{} ریال", fmt_short(src.remaining * f)),
+                        Some(ViewTab::Recovery),
+                    ),
+                    dive_card(
+                        "مالی و حواله",
+                        false,
+                        "خسارت پرداختی",
+                        format!("{} ریال", fmt_short(src.paid * f)),
+                        "حواله غالب",
+                        src.pay_type.into(),
+                        None,
+                    ),
+                ]),
+        ]);
+
+    let inspector_col = Node::new(Kind::Div)
+        .style(Style::column().width(400.).gap(14.))
+        .children(vec![inspector_hero, status_bars, deep_dive]);
+
+    Node::new(Kind::Div)
+        .style(Style::row().gap(18.).align(Align::Start))
+        .children(vec![inspector_col, map_card])
+}
+
+fn render_authenticity(st: &AtlasState, p: Palette) -> View {
+    let range = st.auth_range.get();
+    let rf = range.factor();
+    let branch = st.auth_branch.get();
+    let bf = if branch.is_some() { 0.35 } else { 1.0 };
+    let mult = rf * bf;
+    let def = range.is_default() && branch.is_none();
+
+    let header = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .justify(Justify::SpaceBetween)
+                .align(Align::Center)
+                .wrap()
+                .gap(12.),
+        )
+        .children(vec![
+            range_pills(p, range, st.auth_range.clone()),
+            Node::new(Kind::Div)
+                .style(Style::column().gap(2.).align(Align::End))
+                .children(vec![
+                    Node::text("آزمایشگاه تحلیلی اصالت بیمه‌نامه")
+                        .style(rtl_text(21.0, p.txt1, 800)),
+                    Node::text("روند ماهانه صدور، ترکیب مراجع قضایی-انتظامی و مقایسه شعب")
+                        .style(rtl_text(12.0, p.txt2, 400)),
+                ]),
+        ]);
+
+    // Wave Area Chart Card with Hover Tooltip
+    let big_total = if def {
+        500
+    } else {
+        (500.0 * mult).round().max(15.0) as i64
+    };
+    let top_prov_val = if def {
+        360
+    } else {
+        (360.0 * mult).round() as i64
+    };
+    let peak_val = if def {
+        187
+    } else {
+        (187.0 * mult).round() as i64
+    };
+    let dur_val = if def {
+        5
+    } else {
+        (5.0 - (1.0 - rf)).round().max(2.0) as i64
+    };
+
+    let mini_kpi = |k: &str, v: String, col: u32| -> View {
+        Node::new(Kind::Div)
+            .style(
+                Style::column()
+                    .padding_edges(Insets::new(9., 14., 9., 14.))
+                    .gap(2.)
+                    .radius(13.)
+                    .background(p.bg1)
+                    .border(1., p.border),
+            )
+            .children(vec![
+                Node::text(k).style(rtl_text(10.5, p.txt2, 500)),
+                Node::text(v).style(rtl_text(14.0, col, 800)),
+            ])
+    };
+
+    let sel_month = st.auth_month.get();
+    let wave_scene = auth_wave_scene(p, mult, def, sel_month);
+    let wave_hit_scene = wave_scene.clone();
+    let wave_month_sig = st.auth_month.clone();
+    let wave_canvas = Node::widget(Widget::Canvas)
+        .drawing(wave_scene)
+        .id("auth-wave-canvas")
+        .label("نمودار روند ماهانه اصالت بیمه‌نامه")
+        .style(
+            Style::column()
+                .width(700.)
+                .height(195.)
+                .cursor(Cursor::Pointer)
+                .clip(),
+        )
+        .on_canvas(move |ev| match ev {
+            CanvasEvent::Pick { x, y } | CanvasEvent::Hover { x, y } => {
+                let hit = wave_hit_scene
+                    .hit(Camera::default(), x, y)
+                    .filter(|sid| (200..212).contains(sid))
+                    .map(|sid| (sid - 200) as usize);
+                if wave_month_sig.get() != hit {
+                    let _ = wave_month_sig.set(hit);
+                }
+            }
+            CanvasEvent::Leave => {
+                if wave_month_sig.get().is_some() {
+                    let _ = wave_month_sig.set(None);
+                }
+            }
+            _ => {}
+        });
+
+    let mut wave_box_children = vec![wave_canvas];
+    if let Some(idx) = sel_month {
+        let m = MONTHLY_AUTH[idx];
+        let v = if def {
+            m.value
+        } else {
+            ((m.value as f64) * mult).round().max(8.0) as i64
+        };
+        let px = (28.0 + (idx as f32) * (644.0 / 11.0) - 65.).clamp(8., 545.);
+        let py = (152.0 - (v as f32 / 210.0) * 124.0 - 58.).clamp(4., 130.);
+        wave_box_children.push(
+            Node::new(Kind::Div)
+                .style(
+                    Style::column()
+                        .absolute()
+                        .left(Length::Px(px))
+                        .top(Length::Px(py))
+                        .z_index(40)
+                        .padding_edges(Insets::new(8., 12., 8., 12.))
+                        .gap(2.)
+                        .radius(12.)
+                        .background(p.glass_strong)
+                        .border(1., p.border_hi)
+                        .shadow(p.shadow_float, 14., (0., 6.)),
+                )
+                .children(vec![
+                    Node::text(m.month).style(rtl_text(12.2, p.txt1, 800)),
+                    Node::text(format!("{} اصالت صادر شده", to_fa(&v.to_string())))
+                        .style(rtl_text(11.5, p.cyan, 800)),
+                ]),
+        );
+    }
+
+    let wave_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 20.).grow(1.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Start)
+                        .wrap()
+                        .gap(12.),
+                )
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(Style::row().gap(10.).wrap())
+                        .children(vec![
+                            mini_kpi(
+                                "زمان حادثه تا صدور",
+                                format!("{} روز", to_fa(&dur_val.to_string())),
+                                p.amber,
+                            ),
+                            mini_kpi(
+                                "اوج صدور ماهانه",
+                                format!("مرداد | {}", to_fa(&peak_val.to_string())),
+                                p.cyan,
+                            ),
+                            mini_kpi(
+                                "استان برتر",
+                                format!("تهران | {}", to_fa(&top_prov_val.to_string())),
+                                p.txt1,
+                            ),
+                        ]),
+                    Node::new(Kind::Div)
+                        .style(Style::column().gap(4.).align(Align::End))
+                        .children(vec![
+                            Node::text("مجموع اصالت‌های صادر شده")
+                                .style(rtl_text(12.0, p.txt2, 500)),
+                            Node::new(Kind::Div)
+                                .style(Style::row().gap(10.).align(Align::Center))
+                                .children(vec![
+                                    delta_badge(p, "↓ ۰.۷٪ نسبت به قبل".into(), false),
+                                    Node::text(to_fa(&big_total.to_string()))
+                                        .style(rtl_text(36.0, p.cyan, 900)),
+                                ]),
+                        ]),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::column().width_percent(100.))
+                .children(wave_box_children),
+        ]);
+
+    // Polar Authority Card with Hover on both Ring Segments & Chips
+    let sel_auth = st.auth_authority.get();
+    let polar_scene = polar_authority_scene(p, mult, def, sel_auth);
+    let polar_hit = polar_scene.clone();
+    let polar_sig = st.auth_authority.clone();
+    let polar_canvas = Node::widget(Widget::Canvas)
+        .drawing(polar_scene)
+        .id("polar-auth-canvas")
+        .label("نمودار مراجع درخواست‌کننده")
+        .style(
+            Style::column()
+                .width(185.)
+                .height(185.)
+                .cursor(Cursor::Pointer),
+        )
+        .on_canvas(move |ev| match ev {
+            CanvasEvent::Pick { x, y } | CanvasEvent::Hover { x, y } => {
+                let hit = polar_hit
+                    .hit(Camera::default(), x, y)
+                    .filter(|sid| (300..307).contains(sid))
+                    .map(|sid| AUTHORITIES[(sid - 300) as usize].id);
+                if polar_sig.get() != hit {
+                    let _ = polar_sig.set(hit);
+                }
+            }
+            CanvasEvent::Leave => {
+                if polar_sig.get().is_some() {
+                    let _ = polar_sig.set(None);
+                }
+            }
+            _ => {}
+        });
+
+    let mut auth_chips = Vec::new();
+    for a in AUTHORITIES {
+        let v = if def {
+            a.val
+        } else {
+            ((a.val as f64) * mult).round().max(4.0) as i64
+        };
+        let active = sel_auth == Some(a.id);
+        let sig_c = st.auth_authority.clone();
+        let sig_e = st.auth_authority.clone();
+        let sig_l = st.auth_authority.clone();
+        let aid = a.id;
+        auth_chips.push(
+            Node::widget(Widget::Button)
+                .label(a.name)
+                .style(
+                    Style::row()
+                        .padding_edges(Insets::new(5., 10., 5., 10.))
+                        .gap(6.)
+                        .radius(999.)
+                        .background(if active { p.cyan_dim } else { p.bg1 })
+                        .border(1., if active { p.cyan } else { p.border })
+                        .align(Align::Center)
+                        .cursor(Cursor::Pointer),
+                )
+                .on_click(move |_| {
+                    let next = if sig_c.get() == Some(aid) {
+                        None
+                    } else {
+                        Some(aid)
+                    };
+                    let _ = sig_c.set(next);
+                })
+                .on_event(EventKind::PointerEnter, move |_| {
+                    let _ = sig_e.set(Some(aid));
+                })
+                .on_event(EventKind::PointerLeave, move |_| {
+                    if sig_l.get() == Some(aid) {
+                        let _ = sig_l.set(None);
+                    }
+                })
+                .children(vec![
+                    Node::text(to_fa(&v.to_string())).style(rtl_text(11.0, p.txt1, 800)),
+                    Node::text(a.name).style(rtl_text(
+                        11.0,
+                        if active { p.txt1 } else { p.txt2 },
+                        500,
+                    )),
+                    Node::new(Kind::Div).style(
+                        Style::column()
+                            .width(7.)
+                            .height(7.)
+                            .radius(2.)
+                            .background(a.color),
+                    ),
+                ]),
+        );
+    }
+
+    let polar_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 18.).width(370.).align(Align::Center))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::column()
+                        .width_percent(100.)
+                        .gap(2.)
+                        .align(Align::End),
+                )
+                .children(vec![
+                    Node::text("مراجع درخواست‌کننده").style(rtl_text(15.0, p.txt1, 800)),
+                    Node::text("روی هر بخش هاور کنید").style(rtl_text(11.5, p.txt2, 400)),
+                ]),
+            polar_canvas,
+            Node::new(Kind::Div)
+                .style(Style::row().gap(6.).wrap().justify(Justify::Center))
+                .children(auth_chips),
+        ]);
+
+    let hero_row = Node::new(Kind::Div)
+        .style(Style::row().gap(18.).align(Align::Stretch))
+        .children(vec![polar_card, wave_card]);
+
+    // Branch Leaderboard
+    let mut lb_items = Vec::new();
+    for (i, b) in BRANCHES.iter().enumerate() {
+        let bv = if def {
+            b.val
+        } else {
+            ((b.val as f64) * rf).round().max(12.0) as i64
+        };
+        let active = branch == Some(b.id);
+        let b_sig = st.auth_branch.clone();
+        let bid = b.id;
+        lb_items.push(
+            Node::new(Kind::Div)
+                .role("button")
+                .style(
+                    Style::column()
+                        .padding_edges(Insets::new(10., 13., 10., 13.))
+                        .gap(6.)
+                        .radius(13.)
+                        .background(if active { p.glass_hover } else { p.bg1 })
+                        .border(1., if active { p.amber } else { p.border })
+                        .cursor(Cursor::Pointer)
+                        .hover(HoverStyle {
+                            border: Some((1., p.amber)),
+                            background: Some(p.glass_hover),
+                            translate: Some((-3., 0.)),
+                            ..Default::default()
+                        }),
+                )
+                .on_click(move |_| {
+                    let next = if b_sig.get() == Some(bid) {
+                        None
+                    } else {
+                        Some(bid)
+                    };
+                    let _ = b_sig.set(next);
+                })
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(
+                            Style::row()
+                                .justify(Justify::SpaceBetween)
+                                .align(Align::Center),
+                        )
+                        .children(vec![
+                            Node::text(format!("{} مورد", to_fa(&bv.to_string())))
+                                .style(rtl_text(12.2, p.amber, 800)),
+                            Node::new(Kind::Div)
+                                .style(Style::row().gap(8.).align(Align::Center))
+                                .children(vec![
+                                    Node::text(b.name).style(rtl_text(12.5, p.txt1, 700)),
+                                    Node::text(to_fa(&(i + 1).to_string())).style(
+                                        rtl_center(11.0, p.amber, 800)
+                                            .width(22.)
+                                            .height(22.)
+                                            .radius(7.)
+                                            .background(p.amber_dim),
+                                    ),
+                                ]),
+                        ]),
+                    progress_bar(
+                        p,
+                        ((bv as f32 / 155.0) * 100.0).min(100.0),
+                        0xF59E0B,
+                        0xF97316,
+                        7.,
+                    ),
+                ]),
+        );
+    }
+
+    let mut lb_head_children = Vec::new();
+    if branch.is_some() {
+        let clear_sig = st.auth_branch.clone();
+        lb_head_children.push(
+            Node::widget(Widget::Button)
+                .value("همه شعب ✕")
+                .style(
+                    Style::row()
+                        .padding_edges(Insets::new(5., 10., 5., 10.))
+                        .radius(999.)
+                        .background(p.cyan_dim)
+                        .border(1., p.border_hi)
+                        .color(p.cyan)
+                        .font_family("Vazirmatn")
+                        .font_size(11.0)
+                        .font_weight(700)
+                        .cursor(Cursor::Pointer),
+                )
+                .on_click(move |_| {
+                    let _ = clear_sig.set(None);
+                }),
+        );
+    } else {
+        lb_head_children.push(Node::new(Kind::Div).style(Style::column().width(1.)));
+    }
+    lb_head_children.push(
+        Node::new(Kind::Div)
+            .style(Style::column().gap(2.).align(Align::End))
+            .children(vec![
+                Node::text("رتبه‌بندی شعب تشکیل").style(rtl_text(15.0, p.txt1, 800)),
+                Node::text("کلیک برای فیلتر کردن کل آمار").style(rtl_text(11.5, p.txt2, 400)),
+            ]),
+    );
+
+    let leaderboard_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 18.).width(380.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Center),
+                )
+                .children(lb_head_children),
+            Node::new(Kind::Div)
+                .style(Style::column().gap(8.))
+                .children(lb_items),
+        ]);
+
+    // Province Explorer (Cards / Table) with placeholder text
+    let q = st.auth_query.get();
+    let mode = st.auth_mode.get();
+    let mut list: Vec<_> = province_list()
+        .into_iter()
+        .map(|mut item| {
+            item.count = ((item.count as f64) * rf).round().max(10.0) as i64;
+            item
+        })
+        .filter(|item| q.trim().is_empty() || item.name.contains(q.trim()))
+        .collect();
+    list.sort_by(|a, b| b.count.cmp(&a.count));
+
+    let q_sig = st.auth_query.clone();
+    let search_input = Node::widget(Widget::TextInput)
+        .id("auth-search")
+        .label("جستجوی استان")
+        .placeholder("جستجوی استان...")
+        .value(q.clone())
+        .style(
+            Style::column()
+                .width(185.)
+                .height(34.)
+                .padding_edges(Insets::new(7., 14., 7., 14.))
+                .radius(999.)
+                .background(p.bg1)
+                .border(1., p.border)
+                .color(p.txt1)
+                .font_family("Vazirmatn")
+                .font_size(12.0)
+                .text_direction(TextDirection::RightToLeft)
+                .text_align(TextAlign::Right)
+                .cursor(Cursor::Text),
+        )
+        .on_input(move |ev| {
+            let _ = q_sig.set(ev.value);
+        });
+
+    let m_cards = st.auth_mode.clone();
+    let m_table = st.auth_mode.clone();
+    let mode_switch = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(3.)
+                .padding(3.)
+                .radius(12.)
+                .background(p.bg1)
+                .border(1., p.border),
+        )
+        .children(vec![
+            Node::widget(Widget::Button)
+                .value("جدول")
+                .style(seg_pill_btn(p, mode == AuthViewMode::Table))
+                .on_click(move |_| {
+                    let _ = m_table.set(AuthViewMode::Table);
+                }),
+            Node::widget(Widget::Button)
+                .value("کارت")
+                .style(seg_pill_btn(p, mode == AuthViewMode::Cards))
+                .on_click(move |_| {
+                    let _ = m_cards.set(AuthViewMode::Cards);
+                }),
+        ]);
+
+    let explorer_body = if mode == AuthViewMode::Cards {
+        let cards: Vec<View> = list
+            .iter()
+            .take(15)
+            .map(|item| {
+                let d_txt = format!(
+                    "{}{}٪",
+                    if item.delta >= 0.0 { "+" } else { "-" },
+                    to_fa(&format!("{:.1}", item.delta.abs()))
+                );
+                Node::new(Kind::Div)
+                    .style(
+                        Style::column()
+                            .padding(12.)
+                            .gap(6.)
+                            .radius(14.)
+                            .background(p.bg1)
+                            .border(1., p.border)
+                            .hover(HoverStyle {
+                                border: Some((1., p.cyan)),
+                                translate: Some((0., -2.)),
+                                ..Default::default()
+                            }),
+                    )
+                    .children(vec![
+                        Node::new(Kind::Div)
+                            .style(
+                                Style::row()
+                                    .justify(Justify::SpaceBetween)
+                                    .align(Align::Center),
+                            )
+                            .children(vec![
+                                delta_badge(p, d_txt, item.delta >= 0.0),
+                                Node::text(item.name).style(rtl_text(12.8, p.txt1, 800)),
+                            ]),
+                        Node::new(Kind::Div)
+                            .style(Style::row().justify(Justify::SpaceBetween))
+                            .children(vec![
+                                Node::text(format!("{} اصالت", to_fa(&item.count.to_string())))
+                                    .style(rtl_text(11.5, p.cyan, 800)),
+                                Node::text(format!("{} شعبه", to_fa(&item.branches.to_string())))
+                                    .style(rtl_text(11.5, p.txt2, 400)),
+                            ]),
+                        progress_bar(
+                            p,
+                            ((item.share as f32) * 3.2).min(100.0),
+                            0x0891B2,
+                            0x22D3EE,
+                            6.,
+                        ),
+                    ])
+            })
+            .collect();
+        Node::new(Kind::Div)
+            .style(Style::grid(3).gap(10.))
+            .children(cards)
+    } else {
+        let mut rows = Vec::new();
+        rows.push(
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .padding_edges(Insets::new(9., 12., 9., 12.))
+                        .background(p.bg2)
+                        .radius(10.)
+                        .justify(Justify::SpaceBetween),
+                )
+                .children(vec![
+                    Node::text("تغییر").style(rtl_text(11.5, p.txt2, 700).width(70.)),
+                    Node::text("سهم").style(rtl_text(11.5, p.txt2, 700).width(55.)),
+                    Node::text("تعداد اصالت").style(rtl_text(11.5, p.txt2, 700).width(85.)),
+                    Node::text("شعبه").style(rtl_text(11.5, p.txt2, 700).width(55.)),
+                    Node::text("استان").style(rtl_text(11.5, p.txt2, 700).grow(1.)),
+                    Node::text("#").style(rtl_text(11.5, p.txt2, 700).width(28.)),
+                ]),
+        );
+        for (i, item) in list.iter().take(16).enumerate() {
+            let d_txt = format!(
+                "{}{}٪",
+                if item.delta >= 0.0 { "+" } else { "-" },
+                to_fa(&format!("{:.1}", item.delta.abs()))
+            );
+            rows.push(
+                Node::new(Kind::Div)
+                    .style(
+                        Style::row()
+                            .padding_edges(Insets::new(9., 12., 9., 12.))
+                            .border(1., p.border)
+                            .radius(10.)
+                            .background(p.bg1)
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Center)
+                            .hover(HoverStyle {
+                                background: Some(p.glass_hover),
+                                ..Default::default()
+                            }),
+                    )
+                    .children(vec![
+                        delta_badge(p, d_txt, item.delta >= 0.0),
+                        Node::text(format!("{}٪", to_fa(&item.share.to_string())))
+                            .style(rtl_text(12.0, p.txt1, 500).width(55.)),
+                        Node::text(to_fa(&item.count.to_string()))
+                            .style(rtl_text(12.0, p.cyan, 800).width(85.)),
+                        Node::text(to_fa(&item.branches.to_string()))
+                            .style(rtl_text(12.0, p.txt2, 500).width(55.)),
+                        Node::text(item.name).style(rtl_text(12.2, p.txt1, 700).grow(1.)),
+                        Node::text(to_fa(&(i + 1).to_string()))
+                            .style(rtl_text(11.5, p.txt3, 600).width(28.)),
+                    ]),
+            );
+        }
+        Node::new(Kind::Div)
+            .style(Style::column().gap(6.))
+            .children(rows)
+    };
+
+    let explorer_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 18.).grow(1.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Center)
+                        .wrap()
+                        .gap(10.),
+                )
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(Style::row().gap(8.).align(Align::Center))
+                        .children(vec![mode_switch, search_input]),
+                    Node::new(Kind::Div)
+                        .style(Style::column().gap(2.).align(Align::End))
+                        .children(vec![
+                            Node::text("کاوشگر استانی اصالت").style(rtl_text(15.0, p.txt1, 800)),
+                            Node::text(format!("{} استان فعال", to_fa(&list.len().to_string())))
+                                .style(rtl_text(11.5, p.txt2, 400)),
+                        ]),
+                ]),
+            explorer_body,
+        ]);
+
+    let lower_row = Node::new(Kind::Div)
+        .style(Style::row().gap(18.).align(Align::Start))
+        .children(vec![explorer_card, leaderboard_card]);
+
+    Node::new(Kind::Div)
+        .style(Style::column().gap(18.))
+        .children(vec![header, hero_row, lower_row])
+}
+
+fn render_recovery(st: &AtlasState, p: Palette) -> View {
+    let range = st.rec_range.get();
+    let f = range.factor();
+    let sim_pct = st.rec_sim_pct.get();
+    let total = (800e6 * f).round();
+    let done = (total * (sim_pct as f64 / 100.0)).round();
+    let wait = (total - done).max(0.0);
+    let avg = (3e6 * (0.85 + f * 0.15)).round();
+
+    let header = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .justify(Justify::SpaceBetween)
+                .align(Align::Center)
+                .wrap()
+                .gap(12.),
+        )
+        .children(vec![
+            range_pills(p, range, st.rec_range.clone()),
+            Node::new(Kind::Div)
+                .style(Style::column().gap(2.).align(Align::End))
+                .children(vec![
+                    Node::text("اتاق فرمان بازیافت و شبیه‌ساز وصول")
+                        .style(rtl_text(21.0, p.txt1, 800)),
+                    Node::text(
+                        "تحلیل مالی پرونده‌های بازیافتی، مصادیق مواد قانونی و پیش‌بینی نرخ وصول",
+                    )
+                    .style(rtl_text(12.0, p.txt2, 400)),
+                ]),
+        ]);
+
+    // Simulator Hero Card with Real Draggable Widget::Slider
+    let rec_gauge = Node::widget(Widget::Canvas)
+        .drawing(ring_gauge_scene(
+            94.0,
+            sim_pct as f64,
+            p.emerald,
+            p.border,
+            &format!("{}٪", to_fa(&sim_pct.to_string())),
+            p.emerald,
+            17.0,
+        ))
+        .style(Style::column().width(94.).height(94.));
+
+    let sim_kpi = |k: &str, v: String, col: u32| -> View {
+        Node::new(Kind::Div)
+            .style(
+                Style::column()
+                    .grow(1.)
+                    .padding_edges(Insets::new(11., 14., 11., 14.))
+                    .gap(3.)
+                    .radius(14.)
+                    .background(p.bg1)
+                    .border(1., p.border),
+            )
+            .children(vec![
+                Node::text(k).style(rtl_text(11.0, p.txt2, 500)),
+                Node::text(v).style(rtl_text(14.5, col, 800)),
+            ])
+    };
+
+    let sim_label = if sim_pct == 50 {
+        "نرخ فعلی: ۵۰٪".to_owned()
+    } else {
+        let diff = sim_pct - 50;
+        format!(
+            "شبیه‌سازی: {}٪ ({}{}٪)",
+            to_fa(&sim_pct.to_string()),
+            if diff > 0 { "+" } else { "" },
+            to_fa(&diff.to_string())
+        )
+    };
+
+    let slider_sig = st.rec_sim_pct.clone();
+    let mut slider_ctrl = ControlState {
+        min: Some(20.),
+        max: Some(95.),
+        step: Some(1.),
+        value_now: Some(sim_pct as f64),
+        ..Default::default()
+    };
+    slider_ctrl.value_text = Some(format!("{}٪", to_fa(&sim_pct.to_string())));
+
+    let live_slider = Node::widget(Widget::Slider)
+        .id("rec-sim-slider")
+        .label("شبیه‌ساز هوشمند نرخ وصول")
+        .control(slider_ctrl)
+        .value(sim_pct.to_string())
+        .style(
+            Style::column()
+                .width_percent(100.)
+                .height(32.)
+                .padding(0.)
+                .color(p.emerald)
+                .border(0., p.border)
+                .text_direction(TextDirection::RightToLeft)
+                .cursor(Cursor::Pointer),
+        )
+        .on_input(move |ev| {
+            if let Ok(v) = ev.value.trim().parse::<f64>() {
+                let _ = slider_sig.set(v.round().clamp(20., 95.) as i64);
+            }
+        });
+
+    let sim_minus = st.rec_sim_pct.clone();
+    let sim_plus = st.rec_sim_pct.clone();
+    let presets = [95_i64, 80, 65, 50, 35, 20];
+    let mut preset_btns = Vec::new();
+    preset_btns.push(
+        Node::widget(Widget::Button)
+            .id("sim-plus")
+            .value("+۵٪")
+            .style(seg_pill_btn(p, false).border(1., p.border))
+            .on_click(move |_| {
+                let _ = sim_plus.update(|v| *v = (*v + 5).min(95));
+            }),
+    );
+    for val in presets {
+        let sig = st.rec_sim_pct.clone();
+        preset_btns.push(
+            Node::widget(Widget::Button)
+                .value(format!("{}٪", to_fa(&val.to_string())))
+                .style(seg_pill_btn(p, sim_pct == val))
+                .on_click(move |_| {
+                    let _ = sig.set(val);
+                }),
+        );
+    }
+    preset_btns.push(
+        Node::widget(Widget::Button)
+            .id("sim-minus")
+            .value("−۵٪")
+            .style(seg_pill_btn(p, false).border(1., p.border))
+            .on_click(move |_| {
+                let _ = sim_minus.update(|v| *v = (*v - 5).max(20));
+            }),
+    );
+
+    let sim_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 20.).grow(1.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Center),
+                )
+                .children(vec![
+                    rec_gauge,
+                    Node::new(Kind::Div)
+                        .style(Style::column().gap(4.).align(Align::End))
+                        .children(vec![
+                            Node::text("مجموع قابل بازیافت").style(rtl_text(12.0, p.txt2, 500)),
+                            Node::text(fmt_num(total)).style(rtl_text(34.0, p.cyan, 900)),
+                            Node::text(format!("ریال — میانگین هر پرونده: {} ریال", fmt_num(avg)))
+                                .style(rtl_text(11.5, p.txt2, 500)),
+                        ]),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().gap(10.))
+                .children(vec![
+                    sim_kpi("رشد نسبت به قبل", "+۰.۷٪".into(), p.cyan),
+                    sim_kpi(
+                        "در انتظار بازیافت",
+                        format!("{} ریال", fmt_num(wait)),
+                        p.amber,
+                    ),
+                    sim_kpi("بازیافت شده", format!("{} ریال", fmt_num(done)), p.emerald),
+                ]),
+            Node::new(Kind::Div)
+                .style(
+                    Style::column()
+                        .padding(14.)
+                        .gap(8.)
+                        .radius(16.)
+                        .background(p.bg1)
+                        .border(1., p.border_hi),
+                )
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(
+                            Style::row()
+                                .justify(Justify::SpaceBetween)
+                                .align(Align::Center),
+                        )
+                        .children(vec![
+                            Node::text(sim_label)
+                                .id("sim-status-label")
+                                .style(rtl_text(12.2, p.emerald, 800)),
+                            Node::text("⚡ شبیه‌ساز هوشمند نرخ وصول")
+                                .style(rtl_text(12.2, p.cyan, 700)),
+                        ]),
+                    live_slider,
+                    Node::new(Kind::Div)
+                        .style(Style::row().justify(Justify::SpaceBetween))
+                        .children(vec![
+                            Node::text("۹۵٪ (هدف بهینه)").style(rtl_text(10.5, p.txt3, 500)),
+                            Node::text("۵۰٪ (وضعیت فعلی)").style(rtl_text(10.5, p.txt3, 500)),
+                            Node::text("۲۰٪ (حداقل)").style(rtl_text(10.5, p.txt3, 500)),
+                        ]),
+                    Node::new(Kind::Div)
+                        .style(Style::row().gap(5.).justify(Justify::Center).wrap())
+                        .children(preset_btns),
+                ]),
+        ]);
+
+    // Legal Articles Selector + Morphing Causes
+    let active_art_id = st.rec_art.get();
+    let mut art_cards = Vec::new();
+    for art in REC_ARTICLES.iter().rev() {
+        let active = active_art_id == art.id;
+        let sig = st.rec_art.clone();
+        let aid = art.id;
+        let cnt = ((art.count as f64) * f).round().max(2.0) as i64;
+        art_cards.push(
+            Node::new(Kind::Div)
+                .role("button")
+                .style(
+                    Style::column()
+                        .grow(1.)
+                        .padding(9.)
+                        .gap(5.)
+                        .radius(13.)
+                        .background(if active { p.amber_dim } else { p.bg1 })
+                        .border(1., if active { p.amber } else { p.border })
+                        .align(Align::Center)
+                        .cursor(Cursor::Pointer)
+                        .hover(HoverStyle {
+                            border: Some((1., p.amber)),
+                            translate: Some((0., -2.)),
+                            ..Default::default()
+                        }),
+                )
+                .on_click(move |_| {
+                    let _ = sig.set(aid);
+                })
+                .children(vec![
+                    Node::new(Kind::Div).style(
+                        Style::column()
+                            .width_percent(100.)
+                            .height(4.)
+                            .radius(999.)
+                            .background(art.color),
+                    ),
+                    Node::text(art.name).style(rtl_center(12.0, p.txt1, 800)),
+                    Node::text(format!("{} مورد", to_fa(&cnt.to_string())))
+                        .style(rtl_center(10.0, p.txt2, 500)),
+                ]),
+        );
+    }
+
+    let active_art = REC_ARTICLES
+        .iter()
+        .find(|a| a.id == active_art_id)
+        .unwrap_or(&REC_ARTICLES[1]);
+
+    let cause_rows: Vec<View> = active_art
+        .causes
+        .iter()
+        .map(|c| {
+            let cv = ((c.val as f64) * f).round().max(6.0) as i64;
+            Node::new(Kind::Div)
+                .style(Style::column().gap(4.))
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(Style::row().justify(Justify::SpaceBetween))
+                        .children(vec![
+                            Node::text(format!("{} پرونده", to_fa(&cv.to_string())))
+                                .style(rtl_text(11.8, p.amber, 800)),
+                            Node::text(c.label).style(rtl_text(12.0, p.txt1, 500)),
+                        ]),
+                    progress_bar(
+                        p,
+                        ((cv as f32 / 145.0) * 100.0).min(100.0),
+                        0xFACC15,
+                        0xF59E0B,
+                        8.,
+                    ),
+                ])
+        })
+        .collect();
+
+    let legal_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 20.).width(450.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(Style::column().gap(2.).align(Align::End))
+                .children(vec![
+                    Node::text("تفکیک مواد قانونی و مصادیق").style(rtl_text(15.0, p.txt1, 800)),
+                    Node::text("روی هر ماده کلیک کنید تا مصادیق آن نمایش داده شود")
+                        .style(rtl_text(11.5, p.txt2, 400)),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::row().gap(8.))
+                .children(art_cards),
+            Node::new(Kind::Div)
+                .style(Style::column().gap(10.))
+                .children(cause_rows),
+        ]);
+
+    let hero_row = Node::new(Kind::Div)
+        .style(Style::row().gap(18.).align(Align::Stretch))
+        .children(vec![legal_card, sim_card]);
+
+    // Lower Split: Distribution List + Sortable Province Recovery Table
+    let dist_mode = st.rec_dist.get();
+    let d_amt = st.rec_dist.clone();
+    let d_br = st.rec_dist.clone();
+    let dist_switch = Node::new(Kind::Div)
+        .style(
+            Style::row()
+                .gap(3.)
+                .padding(3.)
+                .radius(12.)
+                .background(p.bg1)
+                .border(1., p.border),
+        )
+        .children(vec![
+            Node::widget(Widget::Button)
+                .value("شعب")
+                .style(seg_pill_btn(p, dist_mode == RecDistMode::Branches))
+                .on_click(move |_| {
+                    let _ = d_br.set(RecDistMode::Branches);
+                }),
+            Node::widget(Widget::Button)
+                .value("مبالغ")
+                .style(seg_pill_btn(p, dist_mode == RecDistMode::Amounts))
+                .on_click(move |_| {
+                    let _ = d_amt.set(RecDistMode::Amounts);
+                }),
+        ]);
+
+    let dist_rows: Vec<(String, i64, i64)> = if dist_mode == RecDistMode::Amounts {
+        REC_AMOUNTS
+            .iter()
+            .map(|d| (d.label.to_owned(), d.cases, d.val))
+            .collect()
+    } else {
+        BRANCHES
+            .iter()
+            .map(|b| (b.name.to_owned(), b.val * 2, b.val))
+            .collect()
+    };
+
+    let dist_items: Vec<View> = dist_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (lbl, cases, val))| {
+            let cv = ((*cases as f64) * f).round().max(10.0) as i64;
+            Node::new(Kind::Div)
+                .style(
+                    Style::column()
+                        .padding_edges(Insets::new(10., 13., 10., 13.))
+                        .gap(6.)
+                        .radius(13.)
+                        .background(p.bg1)
+                        .border(1., p.border)
+                        .hover(HoverStyle {
+                            border: Some((1., p.emerald)),
+                            background: Some(p.glass_hover),
+                            ..Default::default()
+                        }),
+                )
+                .children(vec![
+                    Node::new(Kind::Div)
+                        .style(
+                            Style::row()
+                                .justify(Justify::SpaceBetween)
+                                .align(Align::Center),
+                        )
+                        .children(vec![
+                            Node::text(format!("{} پرونده", to_fa(&cv.to_string())))
+                                .style(rtl_text(12.0, p.emerald, 800)),
+                            Node::new(Kind::Div)
+                                .style(Style::row().gap(8.).align(Align::Center))
+                                .children(vec![
+                                    Node::text(lbl.clone()).style(rtl_text(12.2, p.txt1, 700)),
+                                    Node::text(to_fa(&(i + 1).to_string())).style(
+                                        rtl_center(11.0, p.emerald, 800)
+                                            .width(22.)
+                                            .height(22.)
+                                            .radius(7.)
+                                            .background(p.emerald_dim),
+                                    ),
+                                ]),
+                        ]),
+                    progress_bar(
+                        p,
+                        ((*val as f32 / 155.0) * 100.0).min(100.0),
+                        0x10B981,
+                        0x34D399,
+                        7.,
+                    ),
+                ])
+        })
+        .collect();
+
+    let dist_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 18.).width(380.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Center),
+                )
+                .children(vec![
+                    dist_switch,
+                    Node::new(Kind::Div)
+                        .style(Style::column().gap(2.).align(Align::End))
+                        .children(vec![
+                            Node::text("توزیع پرونده‌های بازیافتی")
+                                .style(rtl_text(15.0, p.txt1, 800)),
+                            Node::text("مقایسه بازه مبالغ یا شعب")
+                                .style(rtl_text(11.5, p.txt2, 400)),
+                        ]),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::column().gap(8.))
+                .children(dist_items),
+        ]);
+
+    // Recovery Province Table
+    let rq = st.rec_query.get();
+    let sort_key = st.rec_sort.get();
+    let sort_asc = st.rec_asc.get();
+    let mut rec_rows: Vec<_> = province_list()
+        .into_iter()
+        .map(|mut item| {
+            item.cases = ((item.cases as f64) * f).round() as i64;
+            item.total_amount = (item.total_amount * f).round();
+            item.recovered = (item.total_amount * (sim_pct as f64 / 100.0)).round();
+            item
+        })
+        .filter(|item| rq.trim().is_empty() || item.name.contains(rq.trim()))
+        .collect();
+    rec_rows.sort_by(|a, b| {
+        let ord = match sort_key {
+            RecSortKey::Cases => a.cases.cmp(&b.cases),
+            RecSortKey::TotalAmount => a.total_amount.total_cmp(&b.total_amount),
+            RecSortKey::Recovered => a.recovered.total_cmp(&b.recovered),
+            RecSortKey::Share => a.share.cmp(&b.share),
+        };
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+
+    let rq_sig = st.rec_query.clone();
+    let rec_search = Node::widget(Widget::TextInput)
+        .id("rec-search")
+        .label("جستجوی استان")
+        .placeholder("جستجوی استان...")
+        .value(rq.clone())
+        .style(
+            Style::column()
+                .width(185.)
+                .height(34.)
+                .padding_edges(Insets::new(7., 14., 7., 14.))
+                .radius(999.)
+                .background(p.bg1)
+                .border(1., p.border)
+                .color(p.txt1)
+                .font_family("Vazirmatn")
+                .font_size(12.0)
+                .text_direction(TextDirection::RightToLeft)
+                .text_align(TextAlign::Right)
+                .cursor(Cursor::Text),
+        )
+        .on_input(move |ev| {
+            let _ = rq_sig.set(ev.value);
+        });
+
+    let sort_btn = |label: &str, key: RecSortKey, width: f32| -> View {
+        let sk = st.rec_sort.clone();
+        let sa = st.rec_asc.clone();
+        let active = sort_key == key;
+        Node::widget(Widget::Button)
+            .value(format!("{label} ⇅"))
+            .style(
+                rtl_text(11.5, if active { p.cyan } else { p.txt2 }, 700)
+                    .width(width)
+                    .padding(2.)
+                    .cursor(Cursor::Pointer)
+                    .hover(HoverStyle {
+                        color: Some(p.cyan),
+                        ..Default::default()
+                    }),
+            )
+            .on_click(move |_| {
+                if sk.get() == key {
+                    let _ = sa.update(|v| *v = !*v);
+                } else {
+                    let _ = sk.set(key);
+                    let _ = sa.set(false);
+                }
+            })
+    };
+
+    let mut table_rows = Vec::new();
+    table_rows.push(
+        Node::new(Kind::Div)
+            .style(
+                Style::row()
+                    .padding_edges(Insets::new(9., 12., 9., 12.))
+                    .background(p.bg2)
+                    .radius(10.)
+                    .justify(Justify::SpaceBetween)
+                    .align(Align::Center),
+            )
+            .children(vec![
+                Node::text("روند").style(rtl_text(11.5, p.txt2, 700).width(68.)),
+                sort_btn("سهم", RecSortKey::Share, 58.),
+                sort_btn("وصول شده", RecSortKey::Recovered, 95.),
+                sort_btn("کل بازیافت", RecSortKey::TotalAmount, 95.),
+                sort_btn("پرونده", RecSortKey::Cases, 62.),
+                Node::text("استان").style(rtl_text(11.5, p.txt2, 700).grow(1.)),
+                Node::text("#").style(rtl_text(11.5, p.txt2, 700).width(26.)),
+            ]),
+    );
+    for (i, r) in rec_rows.iter().take(15).enumerate() {
+        let d_txt = format!(
+            "{}{}٪",
+            if r.delta >= 0.0 { "+" } else { "-" },
+            to_fa(&format!("{:.1}", r.delta.abs()))
+        );
+        table_rows.push(
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .padding_edges(Insets::new(9., 12., 9., 12.))
+                        .background(p.bg1)
+                        .border(1., p.border)
+                        .radius(10.)
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Center)
+                        .hover(HoverStyle {
+                            background: Some(p.glass_hover),
+                            ..Default::default()
+                        }),
+                )
+                .children(vec![
+                    delta_badge(p, d_txt, r.delta >= 0.0),
+                    Node::text(format!("{}٪", to_fa(&r.share.to_string())))
+                        .style(rtl_text(11.8, p.txt1, 500).width(58.)),
+                    Node::text(format!("{} ریال", fmt_short(r.recovered)))
+                        .style(rtl_text(11.8, p.emerald, 800).width(95.)),
+                    Node::text(format!("{} ریال", fmt_short(r.total_amount)))
+                        .style(rtl_text(11.8, p.txt1, 600).width(95.)),
+                    Node::text(fmt_int_fa(r.cases)).style(rtl_text(11.8, p.txt2, 600).width(62.)),
+                    Node::text(r.name).style(rtl_text(12.2, p.txt1, 700).grow(1.)),
+                    Node::text(to_fa(&(i + 1).to_string()))
+                        .style(rtl_text(11.5, p.txt3, 600).width(26.)),
+                ]),
+        );
+    }
+
+    let table_card = Node::new(Kind::Div)
+        .style(glass_panel(p, 18.).grow(1.))
+        .children(vec![
+            Node::new(Kind::Div)
+                .style(
+                    Style::row()
+                        .justify(Justify::SpaceBetween)
+                        .align(Align::Center)
+                        .wrap()
+                        .gap(10.),
+                )
+                .children(vec![
+                    rec_search,
+                    Node::new(Kind::Div)
+                        .style(Style::column().gap(2.).align(Align::End))
+                        .children(vec![
+                            Node::text("عملکرد بازیافت به تفکیک استان")
+                                .style(rtl_text(15.0, p.txt1, 800)),
+                            Node::text("برای مرتب‌سازی روی عنوان ستون‌ها کلیک کنید")
+                                .style(rtl_text(11.5, p.txt2, 400)),
+                        ]),
+                ]),
+            Node::new(Kind::Div)
+                .style(Style::column().gap(6.))
+                .children(table_rows),
+        ]);
+
+    let lower_row = Node::new(Kind::Div)
+        .style(Style::row().gap(18.).align(Align::Start))
+        .children(vec![table_card, dist_card]);
+
+    Node::new(Kind::Div)
+        .style(Style::column().gap(18.))
+        .children(vec![header, hero_row, lower_row])
+}
+
+fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
+    let query = cx.signal(String::new());
+    let q_in = query.clone();
+    let p = if st.dark.get() {
+        Palette::DARK
+    } else {
+        Palette::LIGHT
+    };
+
+    let search = Node::widget(Widget::TextInput)
+        .id("cmd-palette-input")
+        .label("جستجوی استان، تب یا دستور")
+        .placeholder("نام استان، تب یا دستور را تایپ کنید (مثلاً: اصفهان، بازیافت، تم)...")
+        .style(
+            Style::column()
+                .width_percent(100.)
+                .height(42.)
+                .padding_edges(Insets::new(10., 14., 10., 14.))
+                .radius(12.)
+                .background(p.bg1)
+                .border(1., p.border_hi)
+                .color(p.txt1)
+                .font_family("Vazirmatn")
+                .font_size(13.5)
+                .text_direction(TextDirection::RightToLeft)
+                .text_align(TextAlign::Right)
+                .cursor(Cursor::Text),
+        )
+        .on_input(move |ev| {
+            let _ = q_in.set(ev.value);
+        });
+
+    let cmd_overlay = st.cmd_open.clone();
+    let export_cx = cx.clone();
+    let results = dynamic(move || {
+        let q = query.get();
+        let trimmed = q.trim();
+        let p = if st.dark.get() {
+            Palette::DARK
+        } else {
+            Palette::LIGHT
+        };
+        let mut items: Vec<(String, &'static str, Box<dyn Fn()>)> = vec![
+            (
+                "در یک نگاه (نقشه فضایی ایران)".into(),
+                "تب",
+                Box::new({
+                    let v = st.view.clone();
+                    move || {
+                        let _ = v.set(ViewTab::Overview);
+                    }
+                }),
+            ),
+            (
+                "اصالت بیمه‌نامه (آزمایشگاه تحلیلی)".into(),
+                "تب",
+                Box::new({
+                    let v = st.view.clone();
+                    move || {
+                        let _ = v.set(ViewTab::Authenticity);
+                    }
+                }),
+            ),
+            (
+                "بازیافت و شبیه‌ساز وصول".into(),
+                "تب",
+                Box::new({
+                    let v = st.view.clone();
+                    move || {
+                        let _ = v.set(ViewTab::Recovery);
+                    }
+                }),
+            ),
+            (
+                "تغییر تم شب / روز".into(),
+                "دستور",
+                Box::new({
+                    let d = st.dark.clone();
+                    move || {
+                        let _ = d.update(|v| *v = !*v);
+                    }
+                }),
+            ),
+            (
+                "دانلود خروجی CSV".into(),
+                "دستور",
+                Box::new({
+                    let c = export_cx.clone();
+                    let s = st.clone();
+                    move || trigger_export(&c, &s)
+                }),
+            ),
+        ];
+
+        for prov in IRAN_DATA {
+            let v_sig = st.view.clone();
+            let p_sig = st.selected_prov.clone();
+            let pid = prov.id;
+            items.push((
+                format!(
+                    "استان {} ({} پرونده)",
+                    prov.fa,
+                    to_fa(&prov.cases.to_string())
+                ),
+                "استان",
+                Box::new(move || {
+                    let _ = v_sig.set(ViewTab::Overview);
+                    let _ = p_sig.set(pid.into());
+                }),
+            ));
+        }
+
+        let filtered: Vec<View> = items
+            .into_iter()
+            .filter(|(label, _, _)| trimmed.is_empty() || label.contains(trimmed))
+            .take(10)
+            .map(|(label, tag, run)| {
+                let close = st.cmd_open.clone();
+                Node::new(Kind::Div)
+                    .role("button")
+                    .style(
+                        Style::row()
+                            .padding_edges(Insets::new(10., 14., 10., 14.))
+                            .radius(11.)
+                            .background(p.bg1)
+                            .border(1., p.border)
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Center)
+                            .cursor(Cursor::Pointer)
+                            .hover(HoverStyle {
+                                background: Some(p.cyan_dim),
+                                border: Some((1., p.border_hi)),
+                                ..Default::default()
+                            }),
+                    )
+                    .on_click(move |_| {
+                        run();
+                        close.close();
+                    })
+                    .children(vec![
+                        Node::text(tag).style(
+                            rtl_center(10.5, p.txt2, 600)
+                                .padding_edges(Insets::new(2., 8., 2., 8.))
+                                .radius(6.)
+                                .background(p.bg2),
+                        ),
+                        Node::text(label).style(rtl_text(13.0, p.txt1, 600)),
+                    ])
+            })
+            .collect();
+
+        Node::new(Kind::Div)
+            .style(Style::column().gap(6.))
+            .children(filtered)
+    });
+
+    dialog(
+        cmd_overlay,
+        "جستجوی سریع اطلس",
+        Node::new(Kind::Div)
+            .style(
+                Style::column()
+                    .width(520.)
+                    .gap(12.)
+                    .padding(6.)
+                    .background(p.glass_strong),
+            )
+            .children(vec![
+                Node::text("جستجوی سریع استان، تب یا دستور").style(rtl_text(15.5, p.txt1, 800)),
+                search,
+                results,
+            ]),
+    )
+}
+
+pub fn app(cx: Scope) -> View {
+    let st = AtlasState {
+        view: cx.signal(ViewTab::Overview),
+        dark: cx.signal(true),
+        dock_tip: cx.signal(None),
+        ov_range: cx.signal(TimeRange::M12),
+        map_lens: cx.signal(MapLens::All),
+        selected_prov: cx.signal("all".to_owned()),
+        hovered_prov: cx.signal(None),
+        map_camera: cx.signal(default_map_camera()),
+        auth_range: cx.signal(TimeRange::M12),
+        auth_branch: cx.signal(None),
+        auth_mode: cx.signal(AuthViewMode::Cards),
+        auth_query: cx.signal(String::new()),
+        auth_month: cx.signal(None),
+        auth_authority: cx.signal(None),
+        rec_range: cx.signal(TimeRange::M12),
+        rec_sim_pct: cx.signal(50),
+        rec_art: cx.signal("14"),
+        rec_dist: cx.signal(RecDistMode::Amounts),
+        rec_query: cx.signal(String::new()),
+        rec_sort: cx.signal(RecSortKey::TotalAmount),
+        rec_asc: cx.signal(false),
+        cmd_open: OverlayState::new(&cx),
+        toast: cx.signal(None),
+    };
+
+    let mut k_shortcut = Shortcut::new("k");
+    k_shortcut.ctrl = true;
+    let open_cmd = Command::new("atlas-open-cmd", "جستجوی سریع", {
+        let o = st.cmd_open.clone();
+        move || o.show()
+    })
+    .with_shortcut(k_shortcut);
+
+    let palette_modal = {
+        let st = st.clone();
+        dynamic(move || {
+            if !st.cmd_open.open.get() {
+                return Node::fragment(vec![]);
+            }
+            let s = st.clone();
+            Node::component("AtlasCommandPalette", move |cx| {
+                command_palette_modal(&cx, s.clone())
+            })
+        })
+    };
+
+    let root_cx = cx.clone();
+    let main_shell = {
+        let st = st.clone();
+        dynamic(move || {
+            let p = if st.dark.get() {
+                Palette::DARK
+            } else {
+                Palette::LIGHT
+            };
+            let stage_content = match st.view.get() {
+                ViewTab::Overview => render_overview(&st, p),
+                ViewTab::Authenticity => render_authenticity(&st, p),
+                ViewTab::Recovery => render_recovery(&st, p),
+            };
+            let toast_banner = if let Some(msg) = st.toast.get() {
+                let clear_t = st.toast.clone();
+                Node::new(Kind::Div)
+                    .role("button")
+                    .style(
+                        Style::row()
+                            .padding_edges(Insets::new(10., 18., 10., 18.))
+                            .radius(12.)
+                            .background(p.glass_strong)
+                            .border(1., p.cyan)
+                            .shadow(p.shadow_glow, 14., (0., 0.))
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Center)
+                            .cursor(Cursor::Pointer),
+                    )
+                    .on_click(move |_| {
+                        let _ = clear_t.set(None);
+                    })
+                    .children(vec![
+                        Node::text("✕").style(rtl_text(11.0, p.txt2, 700)),
+                        Node::text(msg).style(rtl_text(12.5, p.txt1, 700)),
+                    ])
+            } else {
+                Node::fragment(vec![])
+            };
+
+            Node::new(Kind::Div)
+                .id("atlas-root")
+                .commands(vec![open_cmd.clone()])
+                .style(
+                    Style::column()
+                        .width_percent(100.)
+                        .min_height(900.)
+                        .padding(18.)
+                        .gap(14.)
+                        .background(p.bg0)
+                        .color(p.txt1),
+                )
+                .children(vec![Node::new(Kind::Div)
+                    .style(Style::row().gap(18.).align(Align::Start))
+                    .children(vec![
+                        Node::new(Kind::Div)
+                            .style(Style::column().grow(1.).gap(14.))
+                            .children(vec![stage_content, toast_banner]),
+                        render_dock(&root_cx, &st, p),
+                    ])])
+        })
+    };
+
+    Node::new(Kind::Div)
+        .style(Style::column().width_percent(100.))
+        .children(vec![main_shell, palette_modal])
+}

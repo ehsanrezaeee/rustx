@@ -29,7 +29,8 @@ use vello::{
 };
 use world::World;
 pub fn color(rgb: u32) -> Color {
-    Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+    let (r, g, b, a) = rustx_core::color_parts(rgb);
+    Color::from_rgba8(r, g, b, a)
 }
 fn find_visible(node: &Snapshot, id: NodeId) -> Option<&Snapshot> {
     if node.control.hidden {
@@ -242,6 +243,64 @@ impl Engine {
     pub fn focused_node(&self) -> Option<NodeId> {
         self.focus
     }
+    pub fn hovered_node(&self) -> Option<NodeId> {
+        self.hovered
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+    pub fn root_background(&self) -> u32 {
+        fn first_bg(b: &BoxNode) -> Option<u32> {
+            if let Some(bg) = b.node.style.background {
+                if rustx_core::color_parts(bg).3 == 255 {
+                    return Some(bg);
+                }
+            }
+            b.children.first().and_then(first_bg)
+        }
+        self.boxes
+            .as_ref()
+            .and_then(first_bg)
+            .unwrap_or(self.layout.theme.background)
+    }
+    pub fn current_cursor(&self) -> rustx_core::Cursor {
+        fn find_cursor(b: &BoxNode, id: NodeId) -> Option<rustx_core::Cursor> {
+            if b.node.id == id {
+                let c = b.node.style.cursor;
+                if c != rustx_core::Cursor::Default {
+                    return Some(c);
+                }
+                return Some(match b.node.kind {
+                    rustx_core::Kind::Button => rustx_core::Cursor::Pointer,
+                    rustx_core::Kind::Input => rustx_core::Cursor::Text,
+                    _ if b.node.role == Some("button") || b.node.role == Some("link") => {
+                        rustx_core::Cursor::Pointer
+                    }
+                    _ => rustx_core::Cursor::Default,
+                });
+            }
+            b.children.iter().find_map(|child| find_cursor(child, id))
+        }
+        let Some(id) = self.hovered else {
+            return rustx_core::Cursor::Default;
+        };
+        if self.pressed == Some(id) && self.canvas_at(id).is_some() {
+            return rustx_core::Cursor::Grabbing;
+        }
+        self.boxes
+            .as_ref()
+            .and_then(|root| find_cursor(root, id))
+            .unwrap_or(rustx_core::Cursor::Default)
+    }
+    fn node_has_hover_style(&self, id: NodeId) -> bool {
+        fn check(b: &BoxNode, id: NodeId) -> bool {
+            if b.node.id == id {
+                return b.node.style.hover.is_some();
+            }
+            b.children.iter().any(|c| check(c, id))
+        }
+        self.boxes.as_ref().is_some_and(|root| check(root, id))
+    }
     /// Browser blur has already dispatched its typed event; clear focus without
     /// emitting a second Blur event or moving focus back into the application.
     pub fn blur_node(&mut self, id: NodeId) {
@@ -323,6 +382,44 @@ impl Engine {
             (pointer_down && primary && event.pointer_type == rustx_core::PointerType::Mouse)
                 .then_some((pointer_id, point));
         let mut result = self.runtime.dispatch_with_origin(id, event, &origin_for);
+        match kind {
+            rustx_core::EventKind::PointerEnter => {
+                let prev = self.hovered;
+                self.hovered = Some(id);
+                if prev != Some(id)
+                    && (prev.is_some_and(|old| self.node_has_hover_style(old))
+                        || self.node_has_hover_style(id))
+                {
+                    self.dirty = true;
+                }
+            }
+            rustx_core::EventKind::PointerLeave => {
+                if self.hovered == Some(id) {
+                    self.hovered = None;
+                    if self.node_has_hover_style(id) {
+                        self.dirty = true;
+                    }
+                }
+                if self.canvas_at(id).is_some() {
+                    self.runtime
+                        .canvas(id, rustx_core::drawing::CanvasEvent::Leave);
+                }
+            }
+            rustx_core::EventKind::PointerMove => {
+                if captured.is_none() && self.pressed.is_none() {
+                    if let Some(rect) = self.canvas_at(id) {
+                        self.runtime.canvas(
+                            id,
+                            rustx_core::drawing::CanvasEvent::Hover {
+                                x: point.x - rect.x0,
+                                y: point.y - rect.y0,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
         let drag = self
             .text_drag
             .filter(|(pointer, _, _)| *pointer == pointer_id);
@@ -870,13 +967,14 @@ impl Engine {
         self.scene.reset();
         self.gpu_scene_ready = gpu;
         if gpu {
-            self.painter.build_into_scaled(
+            self.painter.build_into_scaled_with_hover(
                 &mut self.scene,
                 root,
                 &mut self.text,
                 &mut self.world,
                 viewport,
                 self.focus,
+                self.hovered,
                 scale,
             );
             if let Some((shape, ink)) = self.drag_preview() {
@@ -1085,6 +1183,15 @@ impl Engine {
                 id,
                 rustx_core::EventData::new(rustx_core::EventKind::PointerCancel),
             );
+        }
+        if let Some(old) = self.hovered.take() {
+            if self.node_has_hover_style(old) {
+                self.dirty = true;
+            }
+            if self.canvas_at(old).is_some() {
+                self.runtime
+                    .canvas(old, rustx_core::drawing::CanvasEvent::Leave);
+            }
         }
         self.pressed = None;
         self.last_pointer = None;

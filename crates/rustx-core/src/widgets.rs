@@ -59,6 +59,8 @@ pub struct ControlState {
     pub selectable: bool,
     pub value_text: Option<String>,
     pub value_now: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 impl ControlState {
     pub fn password(&self) -> bool {
@@ -244,6 +246,10 @@ impl Node {
     }
     pub fn read_only(mut self, value: bool) -> Self {
         self.control.read_only = value;
+        self
+    }
+    pub fn placeholder(mut self, value: impl Into<String>) -> Self {
+        self.control.placeholder = Some(value.into());
         self
     }
     /// Keep normal Rust text layout/painting while allowing selection and copy.

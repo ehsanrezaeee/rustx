@@ -556,6 +556,7 @@ pub fn VisualEngine(cx: Scope) -> View {
                                             rustx::drawing::CanvasEvent::Pick { x, y } => {
                                                 let _ = pick.set(scene.get().hit(gestures.get(), x, y));
                                             }
+                                            rustx::drawing::CanvasEvent::Hover { .. } | rustx::drawing::CanvasEvent::Leave => {}
                                         }
                                     }
                                 }

@@ -15,6 +15,8 @@ struct PaintKey {
     style: Style,
     editing: bool,
     text: String,
+    placeholder: bool,
+    paint_text: bool,
     size: (f64, f64),
     kind: Kind,
     label_inset: f32,
@@ -22,11 +24,14 @@ struct PaintKey {
     epoch: u64,
 }
 impl PaintKey {
+    #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
         style: &Style,
         editing: bool,
         text: &str,
+        placeholder: bool,
+        paint_text: bool,
         size: (f64, f64),
         kind: Kind,
         label_inset: f32,
@@ -35,12 +40,33 @@ impl PaintKey {
     ) -> bool {
         self.kind == kind
             && self.editing == editing
+            && self.placeholder == placeholder
+            && self.paint_text == paint_text
             && self.epoch == epoch
             && self.size == size
             && self.label_inset == label_inset
             && self.text_scroll == text_scroll
             && self.text == text
             && self.style == *style
+    }
+}
+
+pub(crate) fn gradient_endpoints(
+    angle_deg: Option<f32>,
+    w: f64,
+    h: f64,
+) -> ((f64, f64), (f64, f64)) {
+    match angle_deg {
+        None => ((0., 0.), (w, h)),
+        Some(deg) => {
+            let rad = f64::from(deg - 90.).to_radians();
+            let (sin, cos) = rad.sin_cos();
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let dx = cos * cx;
+            let dy = sin * cy;
+            ((cx - dx, cy - dy), (cx + dx, cy + dy))
+        }
     }
 }
 struct Cached {
@@ -193,12 +219,26 @@ impl SceneEngine {
                 f64::from(shadow.blur),
             );
         }
-        if let Some((a, b)) = s.gradient {
+        if !s.gradient_stops.is_empty() {
+            let (p0, p1) = gradient_endpoints(s.gradient_angle, rect.width(), rect.height());
+            let stops: Vec<(f32, vello::peniko::Color)> = s
+                .gradient_stops
+                .iter()
+                .map(|&(pos, col)| (pos, color(col)))
+                .collect();
             own.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
-                &Gradient::new_linear((0., 0.), (rect.width(), rect.height()))
-                    .with_stops([color(a), color(b)]),
+                &Gradient::new_linear(p0, p1).with_stops(stops.as_slice()),
+                None,
+                &rounded,
+            );
+        } else if let Some((a, b)) = s.gradient {
+            let (p0, p1) = gradient_endpoints(s.gradient_angle, rect.width(), rect.height());
+            own.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                &Gradient::new_linear(p0, p1).with_stops([color(a), color(b)]),
                 None,
                 &rounded,
             );
@@ -214,7 +254,7 @@ impl SceneEngine {
                 &RoundedRect::from_rect(rect.inset(-f64::from(width) * 0.5), f64::from(s.radius)),
             );
         }
-        if matches!(key.kind, Kind::Text | Kind::Button | Kind::Input) {
+        if key.paint_text && !key.text.is_empty() {
             let mut typography = s.typography.clone();
             if key.editing {
                 typography.max_lines = None;
@@ -227,14 +267,29 @@ impl SceneEngine {
                 s.text_direction,
                 &typography,
             );
+            let inner_h = (rect.height() as f32 - s.padding_vertical()).max(0.);
+            let center_y = key.kind == Kind::Button
+                || (key.kind == Kind::Text
+                    && (s.align == rustx_core::Align::Center
+                        || s.justify == rustx_core::Justify::Center));
+            let y_extra = if center_y {
+                ((inner_h - shaped.height) * 0.5).max(0.)
+            } else {
+                0.
+            };
+            let ink = if key.placeholder {
+                color(s.color).with_alpha(0.45)
+            } else {
+                color(s.color)
+            };
             TextEngine::paint(
                 &mut own,
                 &shaped,
                 Affine::translate((
                     f64::from(s.padding_left() + key.label_inset),
-                    f64::from(s.padding_top() - key.text_scroll),
+                    f64::from(s.padding_top() + y_extra - key.text_scroll),
                 )),
-                color(s.color),
+                ink,
             );
         }
         if key.kind == Kind::Image {
@@ -273,7 +328,11 @@ impl SceneEngine {
             return;
         }
         let shape = RoundedRect::from_rect(b.rect, f64::from(b.node.style.radius));
-        if visible && b.node.interactive {
+        if visible
+            && (b.node.interactive
+                || b.node.style.hover.is_some()
+                || b.node.style.cursor != rustx_core::Cursor::Default)
+        {
             self.add_hit(b, viewport, shape, clips);
         }
         if b.node.style.clip {
@@ -334,6 +393,21 @@ impl SceneEngine {
         focus: Option<NodeId>,
         scale: f64,
     ) {
+        self.build_into_scaled_with_hover(scene, root, text, world, viewport, focus, None, scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_into_scaled_with_hover(
+        &mut self,
+        scene: &mut Scene,
+        root: &BoxNode,
+        text: &mut TextEngine,
+        world: &mut Option<World>,
+        viewport: Rect,
+        focus: Option<NodeId>,
+        hovered: Option<NodeId>,
+        scale: f64,
+    ) {
         self.begin_frame();
         let mut seen = std::mem::take(&mut self.seen);
         seen.clear();
@@ -352,14 +426,15 @@ impl SceneEngine {
             scene,
             &mut seen,
             focus,
+            hovered,
             scale_transform,
             &mut canvas_rebuilt,
         );
         self.cache.retain(|id, _| seen.contains(id));
         self.canvas_cache.retain(|id, _| seen.contains(id));
         self.seen = seen;
-        if self.cache.len() > 4096
-            || ((self.painted > 0 || canvas_rebuilt) && self.cache_bytes() > 16 * 1024 * 1024)
+        if self.cache.len() > 2048
+            || ((self.painted > 0 || canvas_rebuilt) && self.cache_bytes() > 4 * 1024 * 1024)
         {
             self.cache.clear();
             self.canvas_cache.clear();
@@ -383,7 +458,52 @@ impl SceneEngine {
             }
             rustx_core::drawing::Primitive::Path { stroke, .. } => {
                 let path = crate::drawing::shape_path(item);
-                target.fill(Fill::NonZero, transform, color(item.fill), None, &path);
+                if rustx_core::color_parts(item.fill).3 > 0 {
+                    target.fill(Fill::NonZero, transform, color(item.fill), None, &path);
+                }
+                if let Some((width, c)) = stroke {
+                    target.stroke(&Stroke::new(*width), transform, color(*c), None, &path);
+                }
+            }
+            rustx_core::drawing::Primitive::StrokePath {
+                width,
+                color: stroke_col,
+                round_cap,
+                dash,
+                ..
+            } => {
+                let path = crate::drawing::shape_path(item);
+                let mut stroke = Stroke::new(*width);
+                if *round_cap {
+                    stroke = stroke
+                        .with_caps(vello::kurbo::Cap::Round)
+                        .with_join(vello::kurbo::Join::Round);
+                }
+                if let Some((on, off)) = dash {
+                    stroke = stroke.with_dashes(0., [*on, *off]);
+                }
+                target.stroke(&stroke, transform, color(*stroke_col), None, &path);
+            }
+            rustx_core::drawing::Primitive::GradientPath {
+                start,
+                end,
+                stops,
+                stroke,
+                ..
+            } => {
+                let path = crate::drawing::shape_path(item);
+                let b = item.bounds;
+                let p0 = (start.0 - b.x0, start.1 - b.y0);
+                let p1 = (end.0 - b.x0, end.1 - b.y0);
+                let grad_stops: Vec<(f32, vello::peniko::Color)> =
+                    stops.iter().map(|&(pos, col)| (pos, color(col))).collect();
+                target.fill(
+                    Fill::NonZero,
+                    transform,
+                    &Gradient::new_linear(p0, p1).with_stops(grad_stops.as_slice()),
+                    None,
+                    &path,
+                );
                 if let Some((width, c)) = stroke {
                     target.stroke(&Stroke::new(*width), transform, color(*c), None, &path);
                 }
@@ -394,6 +514,40 @@ impl SceneEngine {
             } => {
                 let shaped = text.shape(content, *size, item.bounds.width() as f32);
                 TextEngine::paint(target, &shaped, transform, color(item.fill));
+            }
+            rustx_core::drawing::Primitive::StyledText {
+                text: content,
+                size,
+                align,
+                weight,
+                family,
+                shadow,
+            } => {
+                let typography = rustx_core::Typography {
+                    family: family.clone(),
+                    weight: *weight,
+                    line_height: None,
+                    max_lines: None,
+                };
+                let shaped = text.shape_with_typography(
+                    content,
+                    *size,
+                    item.bounds.width() as f32,
+                    *align,
+                    rustx_core::TextDirection::Auto,
+                    &typography,
+                );
+                let y_off = ((item.bounds.height() - f64::from(shaped.height)) * 0.5).max(0.);
+                let placed = transform * Affine::translate((0., y_off));
+                if let Some(sh) = shadow {
+                    TextEngine::paint(
+                        target,
+                        &shaped,
+                        placed * Affine::translate((0., 1.0)),
+                        color(*sh),
+                    );
+                }
+                TextEngine::paint(target, &shaped, placed, color(item.fill));
             }
             rustx_core::drawing::Primitive::Image { key } => {
                 if let Some(image) = images.get(key) {
@@ -604,11 +758,18 @@ impl SceneEngine {
         scene: &mut Scene,
         seen: &mut HashSet<NodeId>,
         focus: Option<NodeId>,
+        hovered: Option<NodeId>,
         scale_transform: Affine,
         canvas_rebuilt: &mut bool,
     ) {
         seen.insert(b.node.id);
-        let s = &b.node.style;
+        let is_hovered = hovered == Some(b.node.id) && b.node.style.hover.is_some();
+        let effective_style: Cow<'_, Style> = if is_hovered {
+            Cow::Owned(b.node.style.with_hover())
+        } else {
+            Cow::Borrowed(&b.node.style)
+        };
+        let s = effective_style.as_ref();
         let visible = Self::visible(b, viewport);
         if !visible && s.clip {
             return;
@@ -618,21 +779,34 @@ impl SceneEngine {
             scene.push_layer(Mix::Normal, s.opacity, scale_transform, &viewport);
         }
         if visible {
-            let content: Cow<'_, str> =
-                if matches!(b.node.kind, Kind::Text | Kind::Button | Kind::Input) {
-                    if b.node.children.is_empty() {
-                        Cow::Borrowed(b.node.control.value_text.as_deref().unwrap_or(&b.node.text))
-                    } else {
-                        Cow::Owned(b.node.text_content())
-                    }
+            let paint_text = (matches!(b.node.kind, Kind::Text | Kind::Input)
+                || (b.node.kind == Kind::Button && !crate::layout::has_element_children(&b.node)))
+                && b.node.role != Some("slider");
+            let raw_content: Cow<'_, str> = if paint_text {
+                if b.node.children.is_empty() {
+                    Cow::Borrowed(b.node.control.value_text.as_deref().unwrap_or(&b.node.text))
                 } else {
-                    Cow::Borrowed(&b.node.text)
-                };
+                    Cow::Owned(b.node.text_content())
+                }
+            } else {
+                Cow::Borrowed(&b.node.text)
+            };
+            let (content, placeholder): (Cow<'_, str>, bool) = if b.node.kind == Kind::Input
+                && raw_content.is_empty()
+                && b.node.control.placeholder.is_some()
+            {
+                (
+                    Cow::Borrowed(b.node.control.placeholder.as_deref().unwrap_or("")),
+                    true,
+                )
+            } else {
+                (raw_content, false)
+            };
             let editing = b.node.editing.is_some();
             let size = (b.rect.width(), b.rect.height());
             let label_inset = crate::controls::label_inset(&b.node);
             let text_scroll = b.node.editing.as_ref().map_or(0., |e| e.scroll_y);
-            let epoch = if matches!(b.node.kind, Kind::Text | Kind::Input | Kind::Button) {
+            let epoch = if paint_text {
                 text.epoch
             } else if b.node.kind == Kind::Image {
                 self.epoch
@@ -644,6 +818,8 @@ impl SceneEngine {
                     s,
                     editing,
                     &content,
+                    placeholder,
+                    paint_text,
                     size,
                     b.node.kind,
                     label_inset,
@@ -657,6 +833,8 @@ impl SceneEngine {
                     style: s.clone(),
                     editing,
                     text: content.into_owned(),
+                    placeholder,
+                    paint_text,
                     size,
                     kind: b.node.kind,
                     label_inset,
@@ -669,12 +847,21 @@ impl SceneEngine {
             }
             scene.append(
                 &self.cache[&b.node.id].scene,
-                Some(scale_transform * Affine::translate(b.rect.origin().to_vec2())),
+                Some(
+                    scale_transform
+                        * Affine::translate((
+                            b.rect.x0 + f64::from(s.translate.0),
+                            b.rect.y0 + f64::from(s.translate.1),
+                        )),
+                ),
             );
             for (rect, ink) in crate::controls::decorations(b) {
                 scene.fill(Fill::NonZero, scale_transform, color(ink), None, &rect);
             }
-            if b.node.interactive {
+            if b.node.interactive
+                || b.node.style.hover.is_some()
+                || b.node.style.cursor != rustx_core::Cursor::Default
+            {
                 self.add_hit(b, viewport, shape, clips);
             }
             if focus == Some(b.node.id) {
@@ -732,6 +919,7 @@ impl SceneEngine {
                 scene,
                 seen,
                 focus,
+                hovered,
                 scale_transform,
                 canvas_rebuilt,
             );

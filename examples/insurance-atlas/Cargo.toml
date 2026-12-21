@@ -1,0 +1,23 @@
+[package]
+name = "insurance-atlas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "insurance_atlas_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "insurance-atlas"
+path = "src/main.rs"
+
+[dependencies]
+rustx = { path = "../../crates/rustx" }
+rustx-engine = { path = "../../crates/rustx-engine" }
+rustx-web = { path = "../../crates/rustx-web" }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "=0.4.50"

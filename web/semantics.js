@@ -470,10 +470,15 @@ export class SemanticProjection {
     setStyle('zIndex', String(g.paint_order ?? 0));
     setStyle(
       'pointerEvents',
-      n.focusable || n.draggable || c.row_count !== undefined || ['list', 'dialog'].includes(n.role)
+      n.focusable ||
+        n.draggable ||
+        n.hoverable ||
+        c.row_count !== undefined ||
+        ['list', 'dialog'].includes(n.role)
         ? 'auto'
         : 'none',
     );
+    setStyle('cursor', n.cursor || '');
     setStyle(
       'clipPath',
       vw > 0 && vh > 0

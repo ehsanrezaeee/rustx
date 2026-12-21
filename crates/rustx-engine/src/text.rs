@@ -13,6 +13,7 @@ use vello::{
 pub struct GlyphRun {
     pub font: Font,
     pub size: f32,
+    pub fake_bold: bool,
     pub glyphs: Vec<Glyph>,
 }
 #[derive(Clone)]
@@ -60,7 +61,7 @@ impl Default for TextEngine {
         Self {
             system: FontSystem::new_with_locale_and_db("en-US".into(), db),
             fonts: HashMap::new(),
-            cache: BudgetCache::new(512, 8 * 1024 * 1024),
+            cache: BudgetCache::new(256, 2 * 1024 * 1024),
             epoch: 0,
             font_bytes: include_bytes!("../assets/DejaVuSans.ttf").len()
                 + include_bytes!("../assets/NotoEmoji.ttf").len(),
@@ -107,6 +108,11 @@ impl TextEngine {
         self.cache.clear();
         self.epoch += 1;
         Ok(())
+    }
+    pub fn set_default_sans_serif(&mut self, family: &str) {
+        self.system.db_mut().set_sans_serif_family(family);
+        self.cache.clear();
+        self.epoch += 1;
     }
     pub fn shape(&mut self, text: &str, size: f32, width: f32) -> Arc<Shaped> {
         self.shape_with(text, size, width, TextAlign::Start, TextDirection::Auto)
@@ -237,6 +243,8 @@ impl TextEngine {
                 TextAlign::Start => None,
                 TextAlign::Center => Some(cosmic_text::Align::Center),
                 TextAlign::End => Some(cosmic_text::Align::End),
+                TextAlign::Left => Some(cosmic_text::Align::Left),
+                TextAlign::Right => Some(cosmic_text::Align::Right),
             });
         }
         buffer.shape_until_scroll(&mut self.system, false);
@@ -309,16 +317,19 @@ impl TextEngine {
                     x: g.x + g.font_size * g.x_offset,
                     y: line.line_y + g.y - g.font_size * g.y_offset,
                 };
-                if let Some(run) = shaped
-                    .runs
-                    .last_mut()
-                    .filter(|r| r.font.data.id() == font.data.id() && r.size == g.font_size)
-                {
+                let face_weight = self.system.db().face(g.font_id).map_or(400, |f| f.weight.0);
+                let fake_bold = typography.weight >= 650 && face_weight < 600;
+                if let Some(run) = shaped.runs.last_mut().filter(|r| {
+                    r.font.data.id() == font.data.id()
+                        && r.size == g.font_size
+                        && r.fake_bold == fake_bold
+                }) {
                     run.glyphs.push(glyph);
                 } else {
                     shaped.runs.push(GlyphRun {
                         font,
                         size: g.font_size,
+                        fake_bold,
                         glyphs: vec![glyph],
                     });
                 }
@@ -410,6 +421,14 @@ impl TextEngine {
                 .transform(transform)
                 .brush(color)
                 .draw(Fill::NonZero, run.glyphs.iter().copied());
+            if run.fake_bold {
+                scene
+                    .draw_glyphs(&run.font)
+                    .font_size(run.size)
+                    .transform(transform * Affine::translate((0.55, 0.)))
+                    .brush(color)
+                    .draw(Fill::NonZero, run.glyphs.iter().copied());
+            }
         }
     }
 }

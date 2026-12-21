@@ -28,7 +28,9 @@ pub(crate) fn shape_path(shape: &DrawShape) -> BezPath {
             path = RoundedRect::from_rect(Rect::new(0., 0., b.width(), b.height()), *radius)
                 .to_path(0.1)
         }
-        Primitive::Path { segments, .. } => {
+        Primitive::Path { segments, .. }
+        | Primitive::StrokePath { segments, .. }
+        | Primitive::GradientPath { segments, .. } => {
             for p in segments {
                 match p {
                     PathSegment::Move(x, y) => path.move_to((x - b.x0, y - b.y0)),

@@ -96,6 +96,9 @@ macro_rules! export_renderer {
 #[macro_export]
 macro_rules! export_app {
     ($root:path) => {
+        $crate::export_app!($root, |_engine: &mut $crate::engine::Engine| {});
+    };
+    ($root:path, $configure:expr) => {
         #[cfg(target_arch = "wasm32")]
         pub mod browser {
             use std::cell::RefCell;
@@ -123,12 +126,13 @@ macro_rules! export_app {
                 let http = h.clone();
                 let svc = services.clone();
                 let queue = tasks.clone();
-                let e = $crate::engine::Engine::new(move |cx| {
+                let mut e = $crate::engine::Engine::new(move |cx| {
                     cx.provide(http.clone());
                     cx.provide(svc.clone());
                     cx.provide(queue.clone());
                     $root(cx)
                 });
+                ($configure)(&mut e);
                 reset_renderer();
                 let mut app = WebApp::new(e, h);
                 app.services = services;

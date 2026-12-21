@@ -1,3 +1,41 @@
+/// Pack a 24-bit RGB color with an 8-bit alpha (`0` = transparent, `255` = opaque).
+/// Stores inverted alpha (`255 - alpha`) in the top byte so existing `0x00RRGGBB` literals stay opaque.
+pub const fn rgba(rgb: u32, alpha: u8) -> u32 {
+    (((255 - alpha) as u32) << 24) | (rgb & 0x00FF_FFFF)
+}
+
+/// Unpack a RustX `u32` color into `(r, g, b, a)` bytes.
+pub const fn color_parts(c: u32) -> (u8, u8, u8, u8) {
+    (
+        ((c >> 16) & 0xFF) as u8,
+        ((c >> 8) & 0xFF) as u8,
+        (c & 0xFF) as u8,
+        255 - ((c >> 24) as u8),
+    )
+}
+
+pub const TRANSPARENT: u32 = rgba(0, 0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Grab,
+    Grabbing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoverStyle {
+    pub background: Option<u32>,
+    pub border: Option<(f32, u32)>,
+    pub color: Option<u32>,
+    pub translate: Option<(f32, f32)>,
+    pub shadow: Option<Shadow>,
+    pub opacity: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Div,
@@ -156,9 +194,13 @@ pub struct Style {
     pub radius: f32,
     pub border: Option<(f32, u32)>,
     pub gradient: Option<(u32, u32)>,
+    pub gradient_angle: Option<f32>,
+    pub gradient_stops: Vec<(f32, u32)>,
     pub shadow: Option<Shadow>,
     pub opacity: f32,
     pub translate: (f32, f32),
+    pub cursor: Cursor,
+    pub hover: Option<Box<HoverStyle>>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -203,9 +245,13 @@ impl Default for Style {
             radius: 0.,
             border: None,
             gradient: None,
+            gradient_angle: None,
+            gradient_stops: vec![],
             shadow: None,
             opacity: 1.,
             translate: (0., 0.),
+            cursor: Cursor::Default,
+            hover: None,
         }
     }
 }
@@ -415,7 +461,48 @@ impl Style {
     }
     pub fn gradient(mut self, start: u32, end: u32) -> Self {
         self.gradient = Some((start, end));
+        self.gradient_stops.clear();
         self
+    }
+    pub fn gradient_linear(mut self, angle_deg: f32, stops: Vec<(f32, u32)>) -> Self {
+        self.gradient_angle = Some(angle_deg);
+        if stops.len() >= 2 {
+            self.gradient = Some((stops[0].1, stops[stops.len() - 1].1));
+            self.gradient_stops = stops;
+        }
+        self
+    }
+    pub fn cursor(mut self, cursor: Cursor) -> Self {
+        self.cursor = cursor;
+        self
+    }
+    pub fn hover(mut self, hover: HoverStyle) -> Self {
+        self.hover = Some(Box::new(hover));
+        self
+    }
+    pub fn with_hover(&self) -> Self {
+        let mut s = self.clone();
+        if let Some(h) = &self.hover {
+            if let Some(bg) = h.background {
+                s.background = Some(bg);
+            }
+            if let Some(border) = h.border {
+                s.border = Some(border);
+            }
+            if let Some(color) = h.color {
+                s.color = color;
+            }
+            if let Some(tr) = h.translate {
+                s.translate = tr;
+            }
+            if let Some(sh) = h.shadow {
+                s.shadow = Some(sh);
+            }
+            if let Some(op) = h.opacity {
+                s.opacity = op;
+            }
+        }
+        s
     }
     pub fn shadow(mut self, color: u32, blur: f32, offset: (f32, f32)) -> Self {
         self.shadow = Some(Shadow {
@@ -487,12 +574,14 @@ pub enum Justify {
     End,
     SpaceBetween,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub enum TextAlign {
     #[default]
     Start,
     Center,
     End,
+    Left,
+    Right,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextDirection {

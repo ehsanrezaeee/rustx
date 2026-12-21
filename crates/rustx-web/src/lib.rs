@@ -178,6 +178,8 @@ struct ProjectedNode {
     value: String,
     focusable: bool,
     draggable: bool,
+    hoverable: bool,
+    cursor: &'static str,
     position: Option<(usize, usize)>,
     app_id: Option<String>,
     control: ProjectedControl,
@@ -358,6 +360,14 @@ impl ProjectedNode {
         if self.inert {
             push_field(out, &mut first, "inert");
             out.extend_from_slice(b"true");
+        }
+        if self.hoverable {
+            push_field(out, &mut first, "hoverable");
+            out.extend_from_slice(b"true");
+        }
+        if !self.cursor.is_empty() {
+            push_field(out, &mut first, "cursor");
+            push_str(out, self.cursor);
         }
         push_field(out, &mut first, "paint_order");
         let _ = write!(out, "{}", self.paint_order);
@@ -572,6 +582,19 @@ fn build_projected_node(
             rustx_core::TextDirection::LeftToRight => Some("ltr".into()),
             rustx_core::TextDirection::RightToLeft => Some("rtl".into()),
         });
+    let cursor = match s.style.cursor {
+        rustx_core::Cursor::Pointer => "pointer",
+        rustx_core::Cursor::Text => "text",
+        rustx_core::Cursor::Grab => "grab",
+        rustx_core::Cursor::Grabbing => "grabbing",
+        rustx_core::Cursor::Default => match s.kind {
+            Kind::Button => "pointer",
+            Kind::Input => "text",
+            _ if role == "button" || role == "link" => "pointer",
+            _ => "",
+        },
+    };
+    let hoverable = s.style.hover.is_some() || s.style.cursor != rustx_core::Cursor::Default;
     ProjectedNode {
         id: s.id,
         role,
@@ -579,6 +602,8 @@ fn build_projected_node(
         value,
         focusable: s.focusable(),
         draggable: s.draggable,
+        hoverable,
+        cursor,
         position: s.position,
         app_id: s.app_id.clone(),
         control: ProjectedControl {
@@ -642,16 +667,18 @@ impl WebApp {
         let dirty = self.engine.cpu_frame(w, h, dpr as f64);
         if dirty {
             self.cpu.sync_images(&self.engine.painter);
-            self.cpu.clear_color = self.engine.layout.theme.background;
+            self.cpu.clear_color = self.engine.root_background();
+            let focus = self.engine.focused_node();
+            let hovered = self.engine.hovered_node();
             if let Some(b) = &self.engine.boxes {
-                let focus = self.engine.focused_node();
-                self.cpu.draw_with_focus(
+                self.cpu.draw_with_state(
                     b,
                     &mut self.engine.text,
                     (w * dpr).round().max(1.) as u32,
                     (h * dpr).round().max(1.) as u32,
                     dpr,
                     focus,
+                    hovered,
                 );
                 self.cpu.drag_preview(self.engine.drag_preview(), dpr);
             }
@@ -893,7 +920,9 @@ impl WebApp {
             let skip_group = role == "group"
                 && semantic_label(node).is_empty()
                 && !node.control.modal
-                && !node.draggable;
+                && !node.draggable
+                && node.style.hover.is_none()
+                && node.style.cursor == rustx_core::Cursor::Default;
             let projected = !skip_group && geometries.contains_key(&node.id);
             flat.push(VisibleEntry {
                 node,
@@ -1140,30 +1169,92 @@ pub use web_sys::HtmlCanvasElement;
 pub mod gpu {
     use rustx_engine::{
         vello::{
-            util::{RenderContext, RenderSurface},
-            wgpu, AaConfig, AaSupport, RenderParams, Renderer, RendererOptions,
+            wgpu::{
+                self, util::TextureBlitter, Device, Queue, Surface, SurfaceConfiguration, Texture,
+                TextureFormat, TextureView,
+            },
+            AaConfig, AaSupport, RenderParams, Renderer, RendererOptions,
         },
         Engine,
     };
+
+    fn create_target(width: u32, height: u32, device: &Device) -> (Texture, TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            format: TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
     pub struct WebGpu {
-        context: RenderContext,
-        surface: RenderSurface<'static>,
+        device: Device,
+        queue: Queue,
+        surface: Surface<'static>,
+        config: SurfaceConfiguration,
+        _target_texture: Texture,
+        target_view: TextureView,
+        blitter: TextureBlitter,
         renderer: Renderer,
     }
     impl WebGpu {
         pub async fn new(canvas: web_sys::HtmlCanvasElement) -> Result<Self, String> {
-            let mut context = RenderContext::new();
-            let surface = context
-                .create_surface(
-                    wgpu::SurfaceTarget::Canvas(canvas),
-                    1,
-                    1,
-                    wgpu::PresentMode::AutoVsync,
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(|e| e.to_string())?;
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+                .ok_or_else(|| "No compatible WebGPU adapter".to_owned())?;
+            let features = adapter.features()
+                & (wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE);
+            let (device, queue) = adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: None,
+                        required_features: features,
+                        required_limits: wgpu::Limits::default(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    },
+                    None,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+            let capabilities = surface.get_capabilities(&adapter);
+            let format = capabilities
+                .formats
+                .into_iter()
+                .find(|it| matches!(it, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm))
+                .ok_or_else(|| "Unsupported WebGPU surface format".to_owned())?;
+            let config = SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: 1,
+                height: 1,
+                present_mode: wgpu::PresentMode::AutoVsync,
+                desired_maximum_frame_latency: 1,
+                alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                view_formats: vec![],
+            };
+            surface.configure(&device, &config);
+            let (target_texture, target_view) = create_target(1, 1, &device);
+            let blitter = TextureBlitter::new(&device, format);
             let renderer = Renderer::new(
-                &context.devices[surface.dev_id].device,
+                &device,
                 RendererOptions {
                     antialiasing_support: AaSupport::area_only(),
                     ..Default::default()
@@ -1171,54 +1262,62 @@ pub mod gpu {
             )
             .map_err(|e| e.to_string())?;
             Ok(Self {
-                context,
+                device,
+                queue,
                 surface,
+                config,
+                _target_texture: target_texture,
+                target_view,
+                blitter,
                 renderer,
             })
         }
         pub fn destroy(&self) {
-            self.context.devices[self.surface.dev_id].device.destroy();
+            self.device.destroy();
         }
         pub fn draw(&mut self, e: &Engine, w: u32, h: u32) -> Result<(), String> {
-            if self.surface.config.width != w || self.surface.config.height != h {
-                self.context
-                    .resize_surface(&mut self.surface, w.max(1), h.max(1));
+            let w = w.max(1);
+            let h = h.max(1);
+            if self.config.width != w || self.config.height != h {
+                let (texture, view) = create_target(w, h, &self.device);
+                self._target_texture = texture;
+                self.target_view = view;
+                self.config.width = w;
+                self.config.height = h;
+                self.surface.configure(&self.device, &self.config);
             }
-            let frame = match self.surface.surface.get_current_texture() {
+            let frame = match self.surface.get_current_texture() {
                 Ok(f) => f,
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                    self.context
-                        .resize_surface(&mut self.surface, w.max(1), h.max(1));
+                    self.surface.configure(&self.device, &self.config);
                     self.surface
-                        .surface
                         .get_current_texture()
                         .map_err(|e| e.to_string())?
                 }
                 Err(e) => return Err(e.to_string()),
             };
-            let d = &self.context.devices[self.surface.dev_id];
             self.renderer
                 .render_to_texture(
-                    &d.device,
-                    &d.queue,
+                    &self.device,
+                    &self.queue,
                     &e.scene,
-                    &self.surface.target_view,
+                    &self.target_view,
                     &RenderParams {
-                        base_color: rustx_engine::color(e.layout.theme.background),
+                        base_color: rustx_engine::color(e.root_background()),
                         width: w,
                         height: h,
                         antialiasing_method: AaConfig::Area,
                     },
                 )
                 .map_err(|e| e.to_string())?;
-            let mut enc = d.device.create_command_encoder(&Default::default());
-            self.surface.blitter.copy(
-                &d.device,
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.blitter.copy(
+                &self.device,
                 &mut enc,
-                &self.surface.target_view,
+                &self.target_view,
                 &frame.texture.create_view(&Default::default()),
             );
-            d.queue.submit([enc.finish()]);
+            self.queue.submit([enc.finish()]);
             frame.present();
             Ok(())
         }
