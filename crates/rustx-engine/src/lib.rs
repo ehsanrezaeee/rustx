@@ -125,7 +125,12 @@ pub struct FrameDelta {
     pub changed_rects: Vec<NodeId>,
 }
 
+/// Logical client size. Components can subscribe without remounting on resize.
+#[derive(Clone)]
+pub struct Viewport(pub rustx_core::Signal<(f32, f32)>);
+
 pub struct Engine {
+    viewport: Viewport,
     pub diagnostics: diagnostics::Diagnostics,
     pub runtime: Runtime,
     pub layout: LayoutEngine,
@@ -139,6 +144,7 @@ pub struct Engine {
     scale: f64,
     dirty: bool,
     focus: Option<NodeId>,
+    pointer_focus: bool,
     last_frame_focus: Option<NodeId>,
     focus_changed: bool,
     pressed: Option<NodeId>,
@@ -170,13 +176,16 @@ impl Engine {
         let runtime = Runtime::new(move |cx| {
             let theme = cx.signal(rustx_core::Theme::DARK);
             cx.provide(rustx_core::ThemeContext(theme.clone()));
-            *out.borrow_mut() = Some(theme);
+            let viewport = Viewport(cx.signal((0., 0.)));
+            cx.provide(viewport.clone());
+            *out.borrow_mut() = Some((theme, viewport));
             root(cx)
         });
-        let theme = saved.borrow().clone().unwrap();
+        let (theme, viewport) = saved.borrow().clone().unwrap();
         Self {
             diagnostics: diagnostics::Diagnostics::default(),
             runtime,
+            viewport,
             theme,
             layout: LayoutEngine::default(),
             text: TextEngine::default(),
@@ -189,6 +198,7 @@ impl Engine {
             scale: 1.,
             dirty: true,
             focus: None,
+            pointer_focus: false,
             last_frame_focus: None,
             focus_changed: false,
             pressed: None,
@@ -240,6 +250,12 @@ impl Engine {
             self.invalidate();
         }
     }
+    /// Keep keyboard focus after a click without drawing a ring during drags.
+    /// Editors still need caret and selection painting regardless of modality.
+    pub fn paint_focus(&self) -> Option<NodeId> {
+        self.focus
+            .filter(|&id| !self.pointer_focus || self.runtime.editor(id).is_some())
+    }
     pub fn focused_node(&self) -> Option<NodeId> {
         self.focus
     }
@@ -284,7 +300,10 @@ impl Engine {
         let Some(id) = self.hovered else {
             return rustx_core::Cursor::Default;
         };
-        if self.pressed == Some(id) && self.canvas_at(id).is_some() {
+        if self.pressed == Some(id)
+            && self.boxes.as_ref().and_then(|b| find_cursor(b, id))
+                == Some(rustx_core::Cursor::Grab)
+        {
             return rustx_core::Cursor::Grabbing;
         }
         self.boxes
@@ -314,6 +333,11 @@ impl Engine {
         id: NodeId,
         event: rustx_core::EventData,
     ) -> rustx_core::DispatchResult {
+        match event.kind {
+            rustx_core::EventKind::PointerDown => self.pointer_focus = true,
+            rustx_core::EventKind::KeyDown => self.pointer_focus = false,
+            _ => {}
+        }
         if self.drag.is_some() && event.is_valid() {
             if let Some(result) = self.drag_event(&event) {
                 return result;
@@ -371,6 +395,7 @@ impl Engine {
             event.kind == rustx_core::EventKind::Click && !event.ctrl && !event.meta && !event.alt;
         let slider_default = matches!(event.kind, rustx_core::EventKind::PointerDown)
             || event.kind == rustx_core::EventKind::PointerMove && captured.is_some();
+        let pointer_idle = event.buttons == 0;
         let pointer_down = event.kind == rustx_core::EventKind::PointerDown;
         let pointer_id = event.pointer_id;
         let kind = event.kind;
@@ -406,7 +431,7 @@ impl Engine {
                 }
             }
             rustx_core::EventKind::PointerMove => {
-                if captured.is_none() && self.pressed.is_none() {
+                if pointer_idle && captured.is_none() && self.pressed.is_none() {
                     if let Some(rect) = self.canvas_at(id) {
                         self.runtime.canvas(
                             id,
@@ -533,7 +558,14 @@ impl Engine {
             nodes.truncate(128);
             self.diagnostics.event(kind, target, nodes, &result);
         }
-        self.dirty = true;
+        // A passive move can enqueue reactive work, which prepare_frame
+        // flushes independently. Hover style changes mark themselves dirty.
+        if kind != rustx_core::EventKind::PointerMove
+            || self.drag.is_some()
+            || self.text_drag.is_some()
+        {
+            self.dirty = true;
+        }
         result
     }
     pub fn focus_node(&mut self, id: NodeId) {
@@ -750,6 +782,9 @@ impl Engine {
         {
             return false;
         }
+        if self.size != (width, height) {
+            let _ = self.viewport.0.set((width, height));
+        }
         if let Ok(theme) = self.theme.peek() {
             if theme != self.layout.theme {
                 self.layout.theme = theme;
@@ -894,6 +929,7 @@ impl Engine {
         self.size = (width, height);
         self.scale = scale;
         self.dirty = false;
+        let focus = self.paint_focus();
         let root = self.boxes.as_mut().unwrap();
         let height = f64::from(height);
         let max_scroll = (root.rect.height() - height).max(0.);
@@ -973,7 +1009,7 @@ impl Engine {
                 &mut self.text,
                 &mut self.world,
                 viewport,
-                self.focus,
+                focus,
                 self.hovered,
                 scale,
             );
@@ -1221,11 +1257,14 @@ impl Engine {
             fraction = 1. - fraction;
         }
         let value = (min + ((max - min) * fraction / step).round() * step).clamp(min, max);
-        self.runtime.input(id, value.to_string(), false);
-        self.dirty = true;
+        if b.node.control.value_now != Some(value) {
+            self.runtime.input(id, value.to_string(), false);
+            self.dirty = true;
+        }
         true
     }
     pub fn tab(&mut self, back: bool) {
+        self.pointer_focus = false;
         let snapshot = self.runtime.shared_snapshot();
         fn collect(s: &rustx_core::Snapshot, out: &mut Vec<NodeId>) {
             if s.control.hidden {
@@ -1281,9 +1320,7 @@ impl Engine {
             self.tab(shift);
             return true;
         }
-        let Some(id) = self.focus else {
-            return false;
-        };
+        let id = self.focus.unwrap_or_else(|| self.host_root());
         let mut event = rustx_core::EventData::key(key);
         event.shift = shift;
         event.ctrl = ctrl;
@@ -1298,7 +1335,7 @@ impl Engine {
             self.dirty = true;
             return true;
         }
-        self.key_target(id, key, shift, ctrl, alt, meta)
+        self.focus.is_some() && self.key_target(id, key, shift, ctrl, alt, meta)
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn insert_key_text(&mut self, text: &str) -> bool {

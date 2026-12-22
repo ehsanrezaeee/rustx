@@ -304,6 +304,7 @@ impl Cells {
 
 #[derive(Clone, Debug)]
 pub struct CanvasScene {
+    pub cache_raster: bool,
     id: u64,
     revision: u64,
     // Only one child can continue a linear history. Other edits of a saved
@@ -411,6 +412,7 @@ impl CanvasScene {
             .map(|_| Arc::new(items.by_ref().take(PAGE).collect()))
             .collect();
         Ok(Self {
+            cache_raster: false,
             id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
             tip: Arc::new(AtomicU64::new(0)),
@@ -421,6 +423,12 @@ impl CanvasScene {
             buckets: Arc::new(buckets),
             large: Arc::new(large),
         })
+    }
+    /// Allow software renderers to composite an immutable drawing as a
+    /// transparent layer, snapping panning to physical pixels.
+    pub fn cached(mut self) -> Self {
+        self.cache_raster = true;
+        self
     }
     pub fn identity(&self) -> (u64, u64) {
         (self.id, self.revision)
@@ -554,6 +562,17 @@ impl CanvasScene {
         ))
     }
     pub fn hit(&self, camera: Camera, x: f64, y: f64) -> Option<u64> {
+        self.hit_where(camera, x, y, |_| true)
+    }
+
+    /// Pick in reverse paint order, skipping decorative shapes before testing geometry.
+    pub fn hit_where(
+        &self,
+        camera: Camera,
+        x: f64,
+        y: f64,
+        accept: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
         if !camera.valid() {
             return None;
         }
@@ -563,6 +582,9 @@ impl CanvasScene {
             .rev()
             .find_map(|i| {
                 let s = self.shape(*i);
+                if !accept(s.id) {
+                    return None;
+                }
                 let p = s.transform.inverse_point(x, y)?;
                 let path = s.path();
                 let point = kurbo::Point::new(p.0, p.1);
@@ -570,6 +592,9 @@ impl CanvasScene {
                     Primitive::StrokePath { .. } => false,
                     _ => crate::color_parts(s.fill).3 > 0 && path.winding(point) != 0,
                 };
+                if filled {
+                    return Some(s.id);
+                }
                 let stroked = match &s.primitive {
                     Primitive::Path {
                         stroke: Some((width, _)),
@@ -591,7 +616,7 @@ impl CanvasScene {
                     }
                     _ => false,
                 };
-                (filled || stroked).then_some(s.id)
+                stroked.then_some(s.id)
             })
     }
 }

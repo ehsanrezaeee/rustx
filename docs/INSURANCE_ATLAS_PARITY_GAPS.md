@@ -54,7 +54,7 @@ Screenshots were inspected directly at `1440 × 900` on Windows (headless Chrome
 
 ### 2.3 Interactive range `<Slider>` — **Fixed**
 - **Implemented in**: [`crates/rustx-engine/src/controls.rs`](../crates/rustx-engine/src/controls.rs) and [`examples/insurance-atlas/src/app.rustx`](../examples/insurance-atlas/src/app.rustx).
-- **Fix**: Upgraded `Widget::Slider` to paint a modern rounded track + active fill + circular thumb honoring `TextDirection::RightToLeft` without raw numeric text overlay, and wired a live draggable `Widget::Slider` (`rec-sim-slider`, 20%–95%) into the Recovery War Room simulator alongside presets and step buttons.
+- The Recovery slider spans 20%–95% on an RTL gradient track. The three captions select 95%, 50% and 20%. Arrow keys change the rate by one point and Page Up or Page Down by five.
 - **Verified**: `renders_all_three_views_and_interactions` unit test verified `rec-sim-slider` presence and simulator updates.
 
 ### 2.4 Input placeholder text — **Fixed**
@@ -72,12 +72,12 @@ Screenshots were inspected directly at `1440 × 900` on Windows (headless Chrome
 | **Stroke-only Canvas paths** | **Fixed** | Added `Primitive::StrokePath` (`width`, `color`, `round_cap`, `dash`) used for SVG icons, rounded-cap ring gauges/donuts, radar beacons, wave polyline, and dashed average line. |
 | **Viewport clear color & full-height dark canvas** | **Fixed** | Synced native (`host.rs`, `gpu.rs`) and web (`rustx-web`) viewport clear color from `Engine::root_background()`, eliminating the mismatched lighter bottom strip. |
 | **Map centering & active dock indicator** | **Fixed** | Centered and scaled the 31-province Iran map cleanly inside the map stage with seamless card background, and added the right-edge cyan active pill bar on the dock rail. |
-| **Backdrop blur (`backdrop-filter`)** | **Open** | Optional glass blur pass behind translucent surfaces is not yet implemented in GPU/CPU renderers. |
-| **Radial & text-clipped gradients** | **Open** | Aurora radial page glows and gradient-filled text spans are not yet implemented. |
-| **Declarative transitions & keyframe animations** | **Open** | Continuous pulsing radar beacon rings (`@keyframes radarPing`) and smooth CSS-style property transitions remain open. |
+| **Backdrop blur** | **Partial** | The software renderer blurs the command palette backdrop. GPU uses the tint alone. Other glass surfaces use translucent fills. |
+| **Radial & text-clipped gradients** | **Partial** | Rust generates the page and map glows. The large totals still use solid ink. |
+| **Transitions & keyframe animations** | **Partial** | The map pulses its rings using a scoped timer and pauses updates during camera motion. CSS easing and panel transitions still differ. |
 | **Native RTL Flex/Grid auto-reversal** | **Open** | Taffy layout does not yet auto-reverse flex rows for `TextDirection::RightToLeft` (currently ordered explicitly in app views). |
-| **Sticky table headers & `max_height` auto-scroll** | **Open** | `ScrollView` uses explicit height without sticky `<thead>` pinning. |
-| **Container-aware SVG `viewBox` auto-fit** | **Open** | Map camera currently uses desktop-calibrated defaults rather than automatic resize-reactive `viewBox` fitting. |
+| **Sticky table headers** | **Implemented in Atlas** | Both tables keep headers outside the independently scrolling body and include 31 provinces before filtering. |
+| **Map fitting** | **Implemented in Atlas** | The stage follows the logical viewport and preserves the camera relative to the SVG center. |
 
 ---
 
@@ -91,7 +91,7 @@ Before optimization, both native Windows (`insurance-atlas.exe` and `rustx-lab.e
 4. **Windows Vulkan default overhead (+117 MB vs DX12)**: `wgpu::Backends::PRIMARY` picked Vulkan over DX12 on Windows.
 5. **Oversized engine cache budgets**: `TextEngine` (8 MB), `SceneEngine` (16 MB), and `CpuRenderer` (`glyphs` 4 MB + `canvas_clips` 8 MB).
 
-### Verified RAM Results (Re-verified After Parity Fixes)
+### Historical RAM results before the retained CPU layers
 - **Windows native `insurance-atlas.exe` (default CPU renderer)**: **`63.5 MB WS / 49.9 MB PM`** (down from `472.0 MB WS / 432.4 MB PM`; both CPU and DX12 GPU `RUSTX_SMOKE_FRAMES=2` smoke runs exit 0).
 - **Windows native `insurance-atlas.exe` (opt-in DX12 GPU, `RUSTX_RENDERER=gpu`)**: **`188.1 MB WS / 182.5 MB PM`** (down from `531.9 MB WS / 519.7 MB PM`; remaining ~157 MB is Vello's hardcoded `BufferSizes`).
 - **Chrome `1440 × 900` isolated profile (`http://127.0.0.1:3030`)**: **`702.2 MB total (139.7 MB GPU)`** (down from `967.1 MB total / 382.2 MB GPU` under WebGPU, and lower than plain `index.html` at `734.4 MB total / 209.9 MB GPU`).

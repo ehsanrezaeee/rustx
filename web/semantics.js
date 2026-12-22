@@ -295,6 +295,7 @@ export class SemanticProjection {
       listen('pointerdown', (e) => {
         if (e.defaultPrevented) return;
         pointer = [e.clientX, e.clientY, false];
+        if (n.cursor === 'grab') el.style.cursor = 'grabbing';
         el.setPointerCapture(e.pointerId);
         el.focus({ preventScroll: true });
         e.preventDefault();
@@ -309,6 +310,10 @@ export class SemanticProjection {
           pointer = [e.clientX, e.clientY, true];
           this.schedule();
         }
+      });
+      listen('lostpointercapture', () => {
+        pointer = null;
+        if (n.cursor === 'grab') el.style.cursor = 'grab';
       });
       listen('pointerup', (e) => {
         if (e.defaultPrevented) {
@@ -479,6 +484,7 @@ export class SemanticProjection {
         : 'none',
     );
     setStyle('cursor', n.cursor || '');
+    setStyle('touchAction', n.cursor === 'grab' || n.role === 'slider' ? 'none' : '');
     setStyle(
       'clipPath',
       vw > 0 && vh > 0

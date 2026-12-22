@@ -366,7 +366,9 @@ impl Snapshot {
     pub fn focusable(&self) -> bool {
         !self.control.disabled
             && !self.control.hidden
-            && (matches!(self.kind, Kind::Button | Kind::Input | Kind::Canvas)
+            && (matches!(self.kind, Kind::Button | Kind::Input)
+                || (self.kind == Kind::Canvas && self.role != Some("presentation"))
+                || (self.role == Some("button") && self.interactive)
                 || self.control.editable
                 || self.control.tab_index.is_some()
                 || matches!(self.role, Some("tab" | "radio" | "option" | "menuitem")))
@@ -1629,7 +1631,10 @@ impl Runtime {
             && self.pointer_captures.remove(&data.pointer_id).is_some();
         let nodes = self.node_path(target);
         if nodes.is_empty() {
-            self.pointer_captures.remove(&data.pointer_id);
+            // A late leave for a removed surface must not release a new drag.
+            if self.captured_pointer(data.pointer_id) == Some(target) {
+                self.pointer_captures.remove(&data.pointer_id);
+            }
             return DispatchResult {
                 pointer_released,
                 ..Default::default()

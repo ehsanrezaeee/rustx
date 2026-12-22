@@ -113,7 +113,19 @@ async function mountHost() {
     preview?.sync(inspection);
   }
   listen(document, 'keydown', (e) => {
-    if (ready) projection.tab(e);
+    if (!ready) return;
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.defaultPrevented &&
+      !e.isComposing &&
+      !e.target?.dataset?.node
+    )
+      projection.hostEvent(
+        'key_down',
+        { key: e.key, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey },
+        e,
+      );
+    projection.tab(e);
   });
   function pump() {
     if (disposed) return;
@@ -295,7 +307,8 @@ async function mountHost() {
     window,
     'touchstart',
     (e) => {
-      touch = { y: e.touches[0]?.clientY, node: e.target.closest?.('[data-node]') };
+      const node = e.target.closest?.('[data-node]');
+      touch = node?.style.touchAction === 'none' ? null : { y: e.touches[0]?.clientY, node };
     },
     { passive: true },
   );

@@ -310,7 +310,6 @@ macro_rules! export_app {
                     let mut a = a.borrow_mut();
                     let a = a.as_mut().unwrap();
                     let result = a.engine.dispatch(id, event);
-                    a.engine.invalidate();
                     a.tasks.poll();
                     serde_json::to_string(&result).unwrap()
                 })

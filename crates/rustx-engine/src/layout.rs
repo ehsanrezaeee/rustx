@@ -61,8 +61,8 @@ impl BoxNode {
             }
             let target = if layer.node.control.modal {
                 Some((
-                    ((width - layer.rect.width()) * 0.5).max(8.),
-                    ((height - layer.rect.height()) * 0.5).max(8.),
+                    ((width - layer.rect.width()) * 0.5).max(0.),
+                    ((height - layer.rect.height()) * 0.5).max(0.),
                 ))
             } else {
                 layer

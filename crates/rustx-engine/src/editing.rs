@@ -113,11 +113,15 @@ pub fn decorations(b: &BoxNode, text: &mut TextEngine) -> Vec<(Rect, u32, f32)> 
         .map(|r| (r + offset, 0x78b4ff, 0.35))
         .collect::<Vec<_>>();
     if editor.selection.anchor == editor.selection.focus {
-        rects.push((
-            caret_rect(&shaped, editor.selection.focus, s.font_size) + offset,
-            s.color,
-            1.,
-        ));
+        let mut caret = caret_rect(&shaped, editor.selection.focus, s.font_size);
+        if b.node.text.is_empty() && s.text_align == rustx_core::TextAlign::Right {
+            caret = caret
+                + vello::kurbo::Vec2::new(
+                    (b.rect.width() - f64::from(s.padding_horizontal()) - caret.width()).max(0.),
+                    0.,
+                );
+        }
+        rects.push((caret + offset, s.color, 1.));
     }
     if editor.composing {
         let preedit = editor.preedit.unwrap_or(editor.selection);

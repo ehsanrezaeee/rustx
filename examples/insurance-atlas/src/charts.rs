@@ -290,7 +290,7 @@ pub fn icon_scene(icon: DockIcon, size: f64, color: u32) -> Rc<CanvasScene> {
             shapes.push(stroke_polyline(1, &pts, true, sw, color));
         }
     }
-    Rc::new(CanvasScene::new(shapes).expect("valid icon scene"))
+    Rc::new(CanvasScene::new(shapes).expect("valid icon scene").cached())
 }
 
 // ================= CIRCULAR RING GAUGES =================
@@ -342,7 +342,7 @@ pub fn ring_gauge_scene(
         },
         transform: Transform::default(),
     });
-    Rc::new(CanvasScene::new(shapes).expect("valid ring gauge"))
+    Rc::new(CanvasScene::new(shapes).expect("valid ring gauge").cached())
 }
 
 /// Three-segment status donut gauge (Pending / Advance / Other).
@@ -407,7 +407,11 @@ pub fn three_seg_donut_scene(
         },
         transform: Transform::default(),
     });
-    Rc::new(CanvasScene::new(shapes).expect("valid 3-seg donut"))
+    Rc::new(
+        CanvasScene::new(shapes)
+            .expect("valid 3-seg donut")
+            .cached(),
+    )
 }
 
 // ================= 12-MONTH AUTHENTICITY WAVE AREA CHART =================
@@ -417,6 +421,7 @@ pub fn auth_wave_scene(
     mult: f64,
     is_default: bool,
     active_month: Option<usize>,
+    width: f64,
 ) -> Rc<CanvasScene> {
     let mut shapes = Vec::new();
     let mut next_id = 1_u64;
@@ -430,8 +435,8 @@ pub fn auth_wave_scene(
             } else {
                 ((d.value as f64) * mult).round().max(8.0) as i64
             };
-            let x = 28.0 + (i as f64) * (644.0 / 11.0);
-            let y = 152.0 - (val as f64 / 210.0) * 124.0;
+            let x = 25.0 + (i as f64) * (650.0 / 11.0);
+            let y = 152.0 - (val as f64 / 210.0) * 128.0;
             (x, y, val, d.month)
         })
         .collect();
@@ -477,7 +482,7 @@ pub fn auth_wave_scene(
     } else {
         (58.0 * mult).round() as i64
     };
-    let avg_y = 152.0 - (avg_val as f64 / 210.0) * 124.0;
+    let avg_y = 152.0 - (avg_val as f64 / 210.0) * 128.0;
     shapes.push(DrawShape {
         id: next_id,
         bounds: Bounds::new(20.0, avg_y - 1.0, 660.0, 2.0),
@@ -568,7 +573,14 @@ pub fn auth_wave_scene(
         ));
     }
 
-    Rc::new(CanvasScene::new(shapes).expect("valid auth wave chart"))
+    for shape in &mut shapes {
+        shape.transform = Transform([width / 700., 0., 0., 195. / 185., 0., 0.]);
+    }
+    Rc::new(
+        CanvasScene::new(shapes)
+            .expect("valid auth wave chart")
+            .cached(),
+    )
 }
 
 // ================= 7-SEGMENT POLAR AUTHORITY RING =================
@@ -676,5 +688,9 @@ pub fn polar_authority_scene(
         transform: Transform::default(),
     });
 
-    Rc::new(CanvasScene::new(shapes).expect("valid polar authority ring"))
+    Rc::new(
+        CanvasScene::new(shapes)
+            .expect("valid polar authority ring")
+            .cached(),
+    )
 }

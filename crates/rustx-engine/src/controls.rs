@@ -100,17 +100,20 @@ pub fn decorations(b: &BoxNode) -> Vec<(BezPath, u32)> {
         let width = (b.rect.width() - 24.).max(1.);
         let track_col = b.node.style.border.map_or(0x334155, |(_, col)| col);
         let fill_col = b.node.style.color;
-        result.push((
-            rounded(Rect::new(x, y, x + width, y + track_h), 4.),
-            track_col,
-        ));
-        if ratio > 0. {
-            let fill_rect = if rtl {
-                Rect::new(x + width * (1. - ratio), y, x + width, y + track_h)
-            } else {
-                Rect::new(x, y, x + width * ratio, y + track_h)
-            };
-            result.push((rounded(fill_rect, 4.), fill_col));
+        // A transparent track lets an application paint its own behind the thumb.
+        if track_col != rustx_core::TRANSPARENT {
+            result.push((
+                rounded(Rect::new(x, y, x + width, y + track_h), 4.),
+                track_col,
+            ));
+            if ratio > 0. {
+                let fill_rect = if rtl {
+                    Rect::new(x + width * (1. - ratio), y, x + width, y + track_h)
+                } else {
+                    Rect::new(x, y, x + width * ratio, y + track_h)
+                };
+                result.push((rounded(fill_rect, 4.), fill_col));
+            }
         }
         if b.node.role == Some("slider") {
             let at = if rtl {

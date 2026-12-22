@@ -197,6 +197,9 @@ pub struct Style {
     pub gradient_angle: Option<f32>,
     pub gradient_stops: Vec<(f32, u32)>,
     pub shadow: Option<Shadow>,
+    pub retain_backdrop: bool,
+    pub backdrop_blur: f32,
+    pub focus_color: u32,
     pub opacity: f32,
     pub translate: (f32, f32),
     pub cursor: Cursor,
@@ -248,6 +251,9 @@ impl Default for Style {
             gradient_angle: None,
             gradient_stops: vec![],
             shadow: None,
+            retain_backdrop: false,
+            backdrop_blur: 0.,
+            focus_color: 0x8ef0c5,
             opacity: 1.,
             translate: (0., 0.),
             cursor: Cursor::Default,
@@ -503,6 +509,22 @@ impl Style {
             }
         }
         s
+    }
+    /// Hint that the content before this node in paint order is usually static.
+    /// The software renderer can retain one such background per frame.
+    pub fn retain_backdrop(mut self) -> Self {
+        self.retain_backdrop = true;
+        self
+    }
+    /// Blur the pixels behind this surface in the software renderer.
+    /// GPU rendering uses the unfiltered background.
+    pub fn backdrop_blur(mut self, radius: f32) -> Self {
+        self.backdrop_blur = radius.clamp(0., 64.);
+        self
+    }
+    pub fn focus_color(mut self, color: u32) -> Self {
+        self.focus_color = color;
+        self
     }
     pub fn shadow(mut self, color: u32, blur: f32, offset: (f32, f32)) -> Self {
         self.shadow = Some(Shadow {

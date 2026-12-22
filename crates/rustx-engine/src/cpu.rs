@@ -1,4 +1,5 @@
 //! Explicit software backend; layout and shaped glyph positions stay in Rust.
+mod backdrop;
 mod canvas_raster;
 
 use self::canvas_raster::{CanvasFrame, CanvasRaster};
@@ -13,6 +14,9 @@ pub struct CpuRenderer {
     fonts: HashMap<u64, fontdue::Font>,
     glyphs: crate::cache::BudgetCache<(u64, u16, u32), (fontdue::Metrics, Vec<u8>)>,
     canvas_clips: crate::cache::BudgetCache<CanvasClipKey, Rc<Mask>>,
+    backdrop: Option<backdrop::Backdrop>,
+    layers: crate::cache::BudgetCache<LayerKey, Rc<Pixmap>>,
+    shadows: crate::cache::BudgetCache<ShadowKey, Pixmap>,
     canvas_raster: Option<CanvasRaster>,
     retained_canvas_this_frame: bool,
     focused: Option<u64>,
@@ -24,6 +28,46 @@ pub struct CpuRenderer {
     images: HashMap<String, Pixmap>,
     image_epoch: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LayerKey {
+    scene: (u64, u64),
+    zoom: u64,
+    scale: u32,
+    fonts: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShadowKey {
+    bounds: [u32; 4],
+    dimensions: (u32, u32),
+    radius: u32,
+    blur: u32,
+    color: u32,
+    alpha: u32,
+}
+
+// Three box filters approximate a Gaussian in linear time. Transpose the
+// output so both axes use contiguous reads, including for large panels.
+fn blur_rows(src: &[u8], dst: &mut [u8], width: usize, radius: usize) {
+    let height = src.len() / width;
+    let diameter = (radius * 2 + 1) as u32;
+    for (y, row) in src.chunks_exact(width).enumerate() {
+        let mut sum = row[..radius.min(width)]
+            .iter()
+            .map(|&x| u32::from(x))
+            .sum::<u32>();
+        for x in 0..width {
+            if let Some(&next) = row.get(x + radius) {
+                sum += u32::from(next);
+            }
+            dst[x * height + y] = ((sum + diameter / 2) / diameter) as u8;
+            if x >= radius {
+                sum -= u32::from(row[x - radius]);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CanvasClipKey {
     bounds: [u64; 4],
@@ -117,6 +161,65 @@ fn fill_opaque(target: &mut Pixmap, rect: Rect, rgb: u32) {
     }
 }
 
+// Unit-scale, integer translations are common for cached layers. Avoid
+// texture sampling and skip transparent pixels altogether.
+fn composite(target: &mut Pixmap, left: i32, top: i32, image: &Pixmap, mask: Option<&Mask>) {
+    if mask.is_some() {
+        target.draw_pixmap(
+            left,
+            top,
+            image.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            mask,
+        );
+        return;
+    }
+    composite_region(
+        target,
+        left,
+        top,
+        image,
+        IntRect::from_xywh(0, 0, image.width(), image.height()).unwrap(),
+    );
+}
+
+fn composite_region(target: &mut Pixmap, left: i32, top: i32, image: &Pixmap, rect: IntRect) {
+    let stride = target.width() as usize;
+    let sw = image.width() as usize;
+    let sx = left.saturating_neg().max(rect.left()) as usize;
+    let x = (left + sx as i32) as usize;
+    let width = stride
+        .saturating_sub(x)
+        .min((rect.right() as usize).saturating_sub(sx));
+    let sy = top.saturating_neg().max(rect.top()) as usize;
+    let y = (top + sy as i32) as usize;
+    let height = (target.height() as usize)
+        .saturating_sub(y)
+        .min((rect.bottom() as usize).saturating_sub(sy));
+    if width == 0 || height == 0 {
+        return;
+    }
+    for row in 0..height {
+        let start = (sy + row) * sw + sx;
+        let src = &image.data()[start * 4..(start + width) * 4];
+        let start = (y + row) * stride + x;
+        let dst = &mut target.data_mut()[start * 4..(start + width) * 4];
+        for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            match src[3] {
+                0 => (),
+                255 => dst.copy_from_slice(src),
+                a => {
+                    let inv = u16::from(255 - a);
+                    for i in 0..4 {
+                        dst[i] = src[i] + ((u16::from(dst[i]) * inv + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl CpuRenderer {
     pub fn drag_preview(&mut self, preview: Option<(RoundedRect, u32)>, scale: f32) {
         if let Some((shape, ink)) = preview {
@@ -138,6 +241,9 @@ impl CpuRenderer {
             fonts: HashMap::new(),
             glyphs: crate::cache::BudgetCache::new(1024, 2 * 1024 * 1024),
             canvas_clips: crate::cache::BudgetCache::new(2, 2 * 1024 * 1024),
+            backdrop: None,
+            layers: crate::cache::BudgetCache::new(32, 24 * 1024 * 1024),
+            shadows: crate::cache::BudgetCache::new(48, 16 * 1024 * 1024),
             canvas_raster: None,
             retained_canvas_this_frame: false,
             focused: None,
@@ -184,7 +290,7 @@ impl CpuRenderer {
     fn paint_focus(&mut self, b: &BoxNode, scale: f32, mask: Option<&Mask>) {
         let p = path(b.rect.inset(2.), b.node.style.radius, scale);
         let mut paint = Paint::default();
-        paint.set_color(color(0x8ef0c5, 1.));
+        paint.set_color(color(b.node.style.focus_color, 1.));
         self.pixmap.stroke_path(
             &p,
             &paint,
@@ -238,6 +344,8 @@ impl CpuRenderer {
     }
     pub fn sync_images(&mut self, scene: &crate::scene::SceneEngine) {
         if self.image_epoch != scene.epoch {
+            self.layers.clear();
+            self.backdrop = None;
             self.images.clear();
             for (key, image) in &scene.images {
                 self.image(key.clone(), image.width, image.height, {
@@ -258,6 +366,8 @@ impl CpuRenderer {
             }
         }
         if let Some(p) = IntSize::from_wh(w, h).and_then(|size| Pixmap::from_vec(rgba, size)) {
+            self.layers.clear();
+            self.backdrop = None;
             self.images.insert(key.into(), p);
         }
     }
@@ -295,8 +405,11 @@ impl CpuRenderer {
         self.culled = 0;
         self.drawing_visible = 0;
         self.retained_canvas_this_frame = false;
-        self.pixmap.fill(color(self.clear_color, 1.));
-        self.walk(root, text, scale, None, 1.);
+        if self.draw_over_backdrop(root, text, scale).is_none() {
+            self.backdrop = None;
+            self.pixmap.fill(color(self.clear_color, 1.));
+            self.walk(root, text, scale, None, 1.);
+        }
         if !self.retained_canvas_this_frame {
             self.canvas_raster = None;
         }
@@ -367,7 +480,7 @@ impl CpuRenderer {
                 m
             });
             std::mem::swap(&mut self.pixmap, &mut layer);
-            self.paint_node(&shifted, text, scale, cropped.as_ref(), 1.);
+            self.paint_node(&shifted, text, scale, cropped.as_ref(), 1., true);
             std::mem::swap(&mut self.pixmap, &mut layer);
             self.pixmap.draw_pixmap(
                 left as i32,
@@ -381,7 +494,7 @@ impl CpuRenderer {
                 None,
             );
         } else {
-            self.paint_node(b, text, scale, mask, alpha);
+            self.paint_node(b, text, scale, mask, alpha, true);
         }
     }
     fn paint_node(
@@ -391,6 +504,7 @@ impl CpuRenderer {
         scale: f32,
         mask: Option<&Mask>,
         alpha: f32,
+        descend: bool,
     ) {
         let is_hovered = self.hovered == Some(b.node.id) && b.node.style.hover.is_some();
         let eff_style: std::borrow::Cow<'_, rustx_core::Style> = if is_hovered {
@@ -399,14 +513,21 @@ impl CpuRenderer {
             std::borrow::Cow::Borrowed(&b.node.style)
         };
         let s = eff_style.as_ref();
-        let rect = if s.translate != (0., 0.) {
-            b.rect + vello::kurbo::Vec2::new(f64::from(s.translate.0), f64::from(s.translate.1))
+        let rect = if s.translate != b.node.style.translate {
+            b.rect
+                + vello::kurbo::Vec2::new(
+                    f64::from(s.translate.0 - b.node.style.translate.0),
+                    f64::from(s.translate.1 - b.node.style.translate.1),
+                )
         } else {
             b.rect
         };
         let p = path(rect, s.radius, scale);
         let mut paint = Paint::default();
         paint.anti_alias = true;
+        if s.backdrop_blur > 0. {
+            self.blur_backdrop(&p, mask, s.backdrop_blur * scale);
+        }
         if let Some(shadow) = s.shadow {
             self.paint_shadow(b, shadow, scale, mask, alpha);
         }
@@ -591,8 +712,10 @@ impl CpuRenderer {
                 alpha,
             );
         }
-        for c in &b.children {
-            self.walk(c, text, scale, child_mask, alpha)
+        if descend {
+            for c in &b.children {
+                self.walk(c, text, scale, child_mask, alpha)
+            }
         }
     }
     fn paint_shadow(
@@ -615,6 +738,28 @@ impl CpuRenderer {
         }
         let local = shifted
             + vello::kurbo::Vec2::new(-(left as f64) / scale as f64, -(top as f64) / scale as f64);
+        if left >= self.pixmap.width() as i32
+            || top >= self.pixmap.height() as i32
+            || left + w as i32 <= 0
+            || top + h as i32 <= 0
+        {
+            return;
+        }
+        let key = ShadowKey {
+            bounds: [local.x0, local.y0, local.x1, local.y1].map(|v| (v as f32 * scale).to_bits()),
+            dimensions: (w, h),
+            radius: (b.node.style.radius * scale).to_bits(),
+            blur: (shadow.blur * scale).to_bits(),
+            color: shadow.color,
+            alpha: alpha.to_bits(),
+        };
+        let draw = |target: &mut Pixmap, image: &Pixmap| {
+            composite(target, left, top, image, mask);
+        };
+        if let Some(image) = self.shadows.get(&key) {
+            draw(&mut self.pixmap, image);
+            return;
+        }
         let mut m = Mask::new(w, h).unwrap();
         m.fill_path(
             &path(local, b.node.style.radius, scale),
@@ -622,56 +767,31 @@ impl CpuRenderer {
             true,
             Transform::identity(),
         );
-        let sigma = (shadow.blur * scale).max(0.01);
-        let radius = (sigma * 3.).ceil() as i32;
-        let weights: Vec<f32> = (-radius..=radius)
-            .map(|x| (-(x * x) as f32 / (2. * sigma * sigma)).exp())
-            .collect();
-        let sum: f32 = weights.iter().sum();
-        let mut temp = vec![0f32; w as usize * h as usize];
-        let mut blurred = vec![0f32; temp.len()];
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let mut n = 0.;
-                for (k, weight) in weights.iter().enumerate() {
-                    let q = x + k as i32 - radius;
-                    if q >= 0 && q < w as i32 {
-                        n += m.data()[(y * w as i32 + q) as usize] as f32 * weight;
-                    }
-                }
-                temp[(y * w as i32 + x) as usize] = n / sum;
-            }
-        }
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let mut n = 0.;
-                for (k, weight) in weights.iter().enumerate() {
-                    let q = y + k as i32 - radius;
-                    if q >= 0 && q < h as i32 {
-                        n += temp[(q * w as i32 + x) as usize] * weight;
-                    }
-                }
-                blurred[(y * w as i32 + x) as usize] = n / sum;
+        let sigma = shadow.blur * scale;
+        let mut tmp = vec![0; m.data().len()];
+        // Each box of radius r contributes r*(r+1)/3 to the variance.
+        let small = ((sigma * sigma + 0.25).sqrt() - 0.5).floor();
+        let wide = ((sigma * sigma - small * (small + 1.)) * 1.5 / (small + 1.)).round() as usize;
+        for i in 0..3 {
+            let radius = small as usize + usize::from(i < wide);
+            if radius > 0 {
+                blur_rows(m.data(), &mut tmp, w as usize, radius);
+                blur_rows(&tmp, m.data_mut(), h as usize, radius);
             }
         }
         let mut image = Pixmap::new(w, h).unwrap();
         let (sr, sg, sb, sa) = rustx_core::color_parts(shadow.color);
         let shadow_alpha = alpha * (f32::from(sa) / 255.);
-        for (pixel, a) in image.data_mut().chunks_exact_mut(4).zip(blurred) {
-            let a = (a * shadow_alpha).clamp(0., 255.) as u16;
+        for (pixel, &a) in image.data_mut().chunks_exact_mut(4).zip(m.data()) {
+            let a = (f32::from(a) * shadow_alpha).clamp(0., 255.) as u16;
             pixel[0] = (u16::from(sr) * a / 255) as u8;
             pixel[1] = (u16::from(sg) * a / 255) as u8;
             pixel[2] = (u16::from(sb) * a / 255) as u8;
             pixel[3] = a as u8;
         }
-        self.pixmap.draw_pixmap(
-            left,
-            top,
-            image.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            mask,
-        );
+        draw(&mut self.pixmap, &image);
+        let bytes = image.data().len();
+        self.shadows.insert(key, image, bytes);
     }
     pub fn glyph_stats(&self) -> (usize, usize) {
         (self.glyphs.len(), self.glyphs.bytes())
@@ -782,6 +902,114 @@ impl CpuRenderer {
             }
         }
     }
+    // Cache in world coordinates, independent of the current viewport and
+    // ancestor clips. Apply clipping only when compositing the layer.
+    fn cached_layer(
+        &mut self,
+        b: &BoxNode,
+        text: &mut TextEngine,
+        scale: f32,
+        clip: &CanvasClip<'_>,
+    ) -> Option<()> {
+        let scene = b.node.drawing.as_ref()?;
+        let camera = b.node.camera;
+        let key = LayerKey {
+            scene: scene.identity(),
+            zoom: camera.zoom.to_bits(),
+            scale: scale.to_bits(),
+            fonts: text.epoch,
+        };
+        let mut bounds = scene.shape(0).paint_bounds();
+        for index in 1..scene.len() {
+            let r = scene.shape(index).paint_bounds();
+            bounds.x0 = bounds.x0.min(r.x0);
+            bounds.x1 = bounds.x1.max(r.x1);
+            bounds.y0 = bounds.y0.min(r.y0);
+            bounds.y1 = bounds.y1.max(r.y1);
+        }
+        let density = camera.zoom * f64::from(scale);
+        let x = (bounds.x0 * density).floor() - 2.;
+        let y = (bounds.y0 * density).floor() - 2.;
+        let w = ((bounds.x1 * density).ceil() - x + 2.) as u32;
+        let h = ((bounds.y1 * density).ceil() - y + 2.) as u32;
+        if w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 4_194_304 {
+            return None;
+        }
+        let layer = if let Some(image) = self.layers.get(&key) {
+            self.drawing_visible += scene.len();
+            image.clone()
+        } else {
+            let mut local = b.clone();
+            local.rect = vello::kurbo::Rect::new(
+                0.,
+                0.,
+                f64::from(w) / f64::from(scale),
+                f64::from(h) / f64::from(scale),
+            );
+            local.node.camera.x = x / density;
+            local.node.camera.y = y / density;
+            local.node.style.radius = 0.;
+            local.node.style.clip = false;
+            let mut layer = Pixmap::new(w, h)?;
+            std::mem::swap(&mut self.pixmap, &mut layer);
+            self.paint_canvas(
+                &local,
+                text,
+                scale,
+                CanvasClip {
+                    path: &path(local.rect, 0., scale),
+                    ancestor: None,
+                    retain_pixels: false,
+                },
+                1.,
+            );
+            std::mem::swap(&mut self.pixmap, &mut layer);
+            let image = Rc::new(layer);
+            self.layers.insert(key, image.clone(), image.data().len());
+            image
+        };
+        let left = (b.rect.x0 * f64::from(scale) + x - camera.x * density).round();
+        let top = (b.rect.y0 * f64::from(scale) + y - camera.y * density).round();
+        let r = clip.path.bounds();
+        if left >= f64::from(r.right())
+            || top >= f64::from(r.bottom())
+            || left + f64::from(w) <= f64::from(r.left())
+            || top + f64::from(h) <= f64::from(r.top())
+        {
+            return Some(());
+        }
+        let inset = b.node.style.radius * scale;
+        let mask =
+            if b.node.style.radius == 0. && pixel_aligned(r, 8191.) && clip.ancestor.is_none() {
+                let Some(rect) = IntRect::from_ltrb(
+                    (r.left() as i32 - left as i32).max(0),
+                    (r.top() as i32 - top as i32).max(0),
+                    (r.right() as i32 - left as i32).min(w as i32),
+                    (r.bottom() as i32 - top as i32).min(h as i32),
+                ) else {
+                    return Some(());
+                };
+                composite_region(&mut self.pixmap, left as i32, top as i32, &layer, rect);
+                return Some(());
+            } else if left >= f64::from(r.left() + inset)
+                && top >= f64::from(r.top() + inset)
+                && left + f64::from(w) <= f64::from(r.right() - inset)
+                && top + f64::from(h) <= f64::from(r.bottom() - inset)
+            {
+                None
+            } else {
+                Some(self.canvas_clip(b, scale, clip.path, clip.ancestor))
+            };
+        composite(
+            &mut self.pixmap,
+            left as i32,
+            top as i32,
+            &layer,
+            mask.as_deref().or(clip.ancestor),
+        );
+        Some(())
+    }
+
     fn paint_canvas(
         &mut self,
         b: &BoxNode,
@@ -793,6 +1021,14 @@ impl CpuRenderer {
         let Some(scene) = &b.node.drawing else {
             return;
         };
+        if clip.retain_pixels
+            && scene.cache_raster
+            && !scene.is_empty()
+            && alpha == 1.
+            && self.cached_layer(b, text, scale, &clip).is_some()
+        {
+            return;
+        }
         let ids = scene.visible(b.node.camera, b.rect.width(), b.rect.height());
         self.drawing_visible += ids.len();
         let clip_bounds = clip.path.bounds();
@@ -844,7 +1080,7 @@ impl CpuRenderer {
                     let Some(clipped) = rect.intersect(&scissor) else {
                         continue;
                     };
-                    if clip.ancestor.is_none() {
+                    if clip.ancestor.is_none() && rustx_core::color_parts(shape.fill).3 == 255 {
                         fill_opaque(&mut self.pixmap, clipped, shape.fill);
                         continue;
                     }
@@ -967,7 +1203,8 @@ impl CpuRenderer {
                     ..
                 } => {
                     paint.set_color(color(*stroke_col, alpha));
-                    let mut st = vello::kurbo::Stroke::new(*width);
+                    let mut st =
+                        vello::kurbo::Stroke::new(*width).with_caps(vello::kurbo::Cap::Butt);
                     if *round_cap {
                         st = st
                             .with_caps(vello::kurbo::Cap::Round)
@@ -1401,6 +1638,54 @@ mod tests {
         assert!(!pixel_aligned(rect, (1 << 23) as f32));
         assert!(axis_aligned_rect(Affine::rotate(0.2), 8., 8., 1.).is_none());
         assert!(axis_aligned_rect(Affine::IDENTITY, f64::INFINITY, 8., 1.).is_none());
+    }
+
+    #[test]
+    fn cached_pan_preserves_transparency_clipping_and_changing_backgrounds() {
+        let scene = Rc::new(
+            CanvasScene::new(vec![
+                DrawShape::rect(
+                    1,
+                    Bounds::new(-8., 4., 22., 12.),
+                    rustx_core::rgba(0xff0000, 128),
+                ),
+                DrawShape::rect(2, Bounds::new(12., 9., 8., 5.), 0x123456),
+            ])
+            .unwrap()
+            .cached(),
+        );
+        let mut engine = crate::Engine::new(move |_| {
+            Node::new(Kind::Div)
+                .style(Style::column().width(64.).height(32.).padding(4.))
+                .children(vec![Node::widget(Widget::Canvas)
+                    .drawing(scene.clone())
+                    .style(
+                        Style::column()
+                            .width(48.)
+                            .height(20.)
+                            .clip()
+                            .retain_backdrop(),
+                    )
+                    .on_canvas(|_| {})])
+        });
+        engine.cpu_frame(64., 32., 1.);
+        let root = &mut engine.boxes.as_mut().unwrap().children[0];
+        let mut cpu = CpuRenderer::new(64, 32);
+        for (x, bg) in [
+            (0., 0x003366),
+            (-12., 0x003366),
+            (-12., 0x224466),
+            (24., 0x224466),
+        ] {
+            root.node.style.background = Some(bg);
+            root.children[0].node.camera.x = x;
+            cpu.draw(root, &mut engine.text, 64, 32, 1.);
+            assert!(cpu.backdrop.is_some());
+            let mut reference = CpuRenderer::new(64, 32);
+            reference.pixmap.fill(color(reference.clear_color, 1.));
+            reference.walk(root, &mut engine.text, 1., None, 1.);
+            assert!(cpu.pixmap.data() == reference.pixmap.data());
+        }
     }
 
     #[test]

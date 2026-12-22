@@ -52,6 +52,17 @@ struct Software {
     _context: softbuffer::Context<Arc<Window>>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
 }
+fn cursor_icon(cursor: rustx_core::Cursor) -> winit::window::CursorIcon {
+    use rustx_core::Cursor;
+    use winit::window::CursorIcon;
+    match cursor {
+        Cursor::Default => CursorIcon::Default,
+        Cursor::Pointer => CursorIcon::Pointer,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::Grabbing => CursorIcon::Grabbing,
+    }
+}
 impl Software {
     fn new(w: Arc<Window>) -> Result<Self, String> {
         let c = softbuffer::Context::new(w.clone()).map_err(|e| e.to_string())?;
@@ -64,7 +75,7 @@ impl Software {
     }
     fn draw(&mut self, e: &mut Engine, w: u32, h: u32, dpr: f32) -> Result<(), String> {
         let clear = e.root_background();
-        let focus = e.focused_node();
+        let focus = e.paint_focus();
         let hovered = e.hovered_node();
         let Some(root) = &e.boxes else { return Ok(()) };
         self.renderer.sync_images(&e.painter);
@@ -87,6 +98,8 @@ impl Software {
 }
 type ResultMessage = (u64, Result<HttpResponse, HostError>);
 struct App {
+    title: String,
+    preferred_size: (f64, f64),
     engine: Engine,
     http: HttpClient,
     services: ServiceClient,
@@ -306,11 +319,17 @@ impl ApplicationHandler<()> for App {
         if self.window.is_some() {
             return;
         }
+        let (mut width, mut height) = self.preferred_size;
+        if let Some(monitor) = events.primary_monitor() {
+            let area = monitor.size().to_logical::<f64>(monitor.scale_factor());
+            width = width.min((area.width - 48.).max(1.));
+            height = height.min((area.height - 96.).max(1.));
+        }
         let w = match events.create_window(
             Window::default_attributes()
-                .with_title("RustX / Stage 3")
+                .with_title(&self.title)
                 .with_visible(false)
-                .with_inner_size(LogicalSize::new(1150., 900.)),
+                .with_inner_size(LogicalSize::new(width, height)),
         ) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -401,14 +420,7 @@ impl ApplicationHandler<()> for App {
                 self.pointer =
                     Point::new(position.x / w.scale_factor(), position.y / w.scale_factor());
                 self.engine.pointer_move(self.pointer);
-                let icon = match self.engine.current_cursor() {
-                    rustx_core::Cursor::Default => winit::window::CursorIcon::Default,
-                    rustx_core::Cursor::Pointer => winit::window::CursorIcon::Pointer,
-                    rustx_core::Cursor::Text => winit::window::CursorIcon::Text,
-                    rustx_core::Cursor::Grab => winit::window::CursorIcon::Grab,
-                    rustx_core::Cursor::Grabbing => winit::window::CursorIcon::Grabbing,
-                };
-                w.set_cursor(icon);
+                w.set_cursor(cursor_icon(self.engine.current_cursor()));
                 if self.engine.runtime.needs_update()
                     || self.engine.is_dirty()
                     || self.engine.runtime.captured_pointer(0).is_some()
@@ -449,10 +461,11 @@ impl ApplicationHandler<()> for App {
                             if id == touch.id {
                                 let dy = point.y - last.y;
                                 let changed = dragged || point.distance(last) > 2.;
-                                if self
-                                    .engine
-                                    .focused_node()
-                                    .is_some_and(|id| self.engine.canvas_at(id).is_some())
+                                if self.engine.runtime.captured_pointer(0).is_some()
+                                    || self
+                                        .engine
+                                        .focused_node()
+                                        .is_some_and(|id| self.engine.canvas_at(id).is_some())
                                 {
                                     self.engine.pointer_move(point);
                                 } else if changed {
@@ -491,6 +504,7 @@ impl ApplicationHandler<()> for App {
                 } else {
                     self.engine.pointer_up(self.pointer);
                 }
+                w.set_cursor(cursor_icon(self.engine.current_cursor()));
                 self.network();
                 w.request_redraw();
             }
@@ -501,7 +515,22 @@ impl ApplicationHandler<()> for App {
                         (p.x / w.scale_factor(), p.y / w.scale_factor())
                     }
                 };
-                self.engine.wheel_at(self.pointer, -x, -y);
+                let zoom = (self.ctrl || self.meta)
+                    .then(|| self.engine.painter.hit(self.pointer))
+                    .flatten()
+                    .and_then(|id| Some((id, self.engine.canvas_at(id)?)));
+                if let Some((id, rect)) = zoom {
+                    self.engine.canvas_event(
+                        id,
+                        rustx_core::drawing::CanvasEvent::Zoom {
+                            x: self.pointer.x - rect.x0,
+                            y: self.pointer.y - rect.y0,
+                            factor: (y * 0.01).exp(),
+                        },
+                    );
+                } else {
+                    self.engine.wheel_at(self.pointer, -x, -y);
+                }
                 w.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
@@ -687,10 +716,29 @@ pub fn run_with_http(engine: Engine, http: HttpClient) -> Result<(), String> {
     run_with_services(engine, http, ServiceClient::default(), TaskQueue::default())
 }
 pub fn run_with_services(
+    engine: Engine,
+    http: HttpClient,
+    services: ServiceClient,
+    tasks: TaskQueue,
+) -> Result<(), String> {
+    run_with_window(
+        engine,
+        http,
+        services,
+        tasks,
+        "RustX / Stage 3",
+        (1150., 900.),
+    )
+}
+
+/// Open the shared host with an application title and preferred logical client size.
+pub fn run_with_window(
     mut engine: Engine,
     http: HttpClient,
     services: ServiceClient,
     tasks: TaskQueue,
+    title: &str,
+    preferred_size: (f64, f64),
 ) -> Result<(), String> {
     if services.capabilities().is_none() {
         services
@@ -708,6 +756,8 @@ pub fn run_with_services(
     });
     let (tx, rx) = mpsc::sync_channel(16);
     let mut a = App {
+        title: title.to_owned(),
+        preferred_size,
         engine,
         http,
         services,

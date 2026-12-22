@@ -10,3 +10,10 @@ rust-version = "1.90"
 lto = "thin"
 codegen-units = 1
 opt-level = "s"
+
+# Keep the size-oriented release profile outside the hot rasterization loops.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.rustx-engine]
+opt-level = 3

@@ -15,6 +15,7 @@ fn rtl_text(size: f32, color: u32, weight: u16) -> Style {
     Style::column()
         .font_family("Vazirmatn")
         .font_size(size)
+        .line_height(size * 1.6)
         .font_weight(weight)
         .color(color)
         .text_direction(TextDirection::RightToLeft)
@@ -25,6 +26,7 @@ fn rtl_center(size: f32, color: u32, weight: u16) -> Style {
     Style::column()
         .font_family("Vazirmatn")
         .font_size(size)
+        .line_height(size * 1.6)
         .font_weight(weight)
         .color(color)
         .text_direction(TextDirection::RightToLeft)
@@ -49,6 +51,7 @@ fn seg_pill_btn(p: Palette, active: bool) -> Style {
         .padding_edges(Insets::new(6., 12., 6., 12.))
         .radius(9.)
         .font_family("Vazirmatn")
+        .height(30.)
         .font_size(11.8)
         .font_weight(600)
         .text_direction(TextDirection::RightToLeft)
@@ -75,7 +78,7 @@ fn delta_badge(p: Palette, text: String, up: bool) -> View {
     };
     Node::text(text).style(
         Style::column()
-            .padding_edges(Insets::new(2., 8., 2., 8.))
+            .padding_edges(Insets::new(1., 6., 1., 6.))
             .radius(999.)
             .background(bg)
             .color(fg)
@@ -95,8 +98,7 @@ fn progress_bar(p: Palette, pct: f32, start: u32, end: u32, height: f32) -> View
                 .width_percent(100.)
                 .height(height)
                 .radius(999.)
-                .background(p.bg1)
-                .clip(),
+                .background(p.bg1),
         )
         .children(vec![Node::new(Kind::Div).style(
             Style::column()
@@ -109,18 +111,26 @@ fn progress_bar(p: Palette, pct: f32, start: u32, end: u32, height: f32) -> View
 
 fn icon_canvas(icon: DockIcon, size: f32, color: u32) -> View {
     Node::widget(Widget::Canvas)
+        .role("presentation")
         .drawing(icon_scene(icon, f64::from(size), color))
         .style(Style::column().width(size).height(size))
 }
 
 #[derive(Clone)]
 struct AtlasState {
+    owner: Scope,
+    viewport: Signal<(f32, f32)>,
+    auth_scroll: Signal<f64>,
+    rec_scroll: Signal<f64>,
+    branch_scroll: Signal<f64>,
+    dist_scroll: Signal<f64>,
     view: Signal<ViewTab>,
     dark: Signal<bool>,
     dock_tip: Signal<Option<(&'static str, f32)>>,
     ov_range: Signal<TimeRange>,
     map_lens: Signal<MapLens>,
     selected_prov: Signal<String>,
+    hover_id: Signal<Option<&'static str>>,
     hovered_prov: Signal<Option<(&'static str, f32, f32)>>,
     map_camera: Signal<Camera>,
     auth_range: Signal<TimeRange>,
@@ -140,42 +150,186 @@ struct AtlasState {
     toast: Signal<Option<String>>,
 }
 
-fn default_map_camera() -> Camera {
-    // Centers the 665x675 Iran SVG nicely inside the desktop map stage
-    Camera {
-        x: -174.0,
-        y: -10.0,
-        zoom: 0.84,
+#[derive(Clone, Copy)]
+struct Deck {
+    width: f32,
+    height: f32,
+    content: f32,
+    mobile: bool,
+    stacked: bool,
+}
+
+impl AtlasState {
+    fn deck(&self) -> Deck {
+        Deck::new(self.viewport.get())
+    }
+}
+impl Deck {
+    fn new((width, height): (f32, f32)) -> Self {
+        let (width, height) = if width > 0. {
+            (width, height)
+        } else {
+            (1440., 900.)
+        };
+        let mobile = width <= 760.;
+        Deck {
+            width,
+            height,
+            mobile,
+            stacked: width <= 1240.,
+            content: (width - if mobile { 28. } else { 156. }).max(1.),
+        }
+    }
+
+    fn pair(self, left: View, right: View) -> View {
+        let (style, children) = if self.stacked {
+            (Style::column(), vec![right, left])
+        } else {
+            (Style::row(), vec![left, right])
+        };
+        Node::new(Kind::Div)
+            .style(style.gap(18.))
+            .children(children)
+    }
+
+    fn panel(self, style: Style, fraction: f32) -> Style {
+        if self.stacked {
+            style.width_percent(100.)
+        } else {
+            style.width((self.content - 18.) * fraction)
+        }
     }
 }
 
-fn trigger_export(cx: &Scope, st: &AtlasState) {
-    let csv = build_csv();
+// Camera state is relative to the SVG center, so resize and zoom keep
+// the same geographic point under the center of the stage.
+#[derive(Clone, Copy)]
+struct MapStage {
+    width: f32,
+    height: f32,
+    scale: f64,
+}
+
+impl MapStage {
+    fn new(deck: Deck) -> Self {
+        let width = (deck.content - if deck.stacked { 2. } else { 430. }).max(1.);
+        let scale = f64::from((width - 32.).clamp(34., 640.)) / 665.;
+        let min = if deck.stacked {
+            0.
+        } else {
+            deck.height - 42. - 140. - 64.
+        };
+        Self {
+            width,
+            height: (675. * scale as f32).ceil().max(min),
+            scale,
+        }
+    }
+    fn camera(self, relative: Camera) -> Camera {
+        let zoom = (relative.zoom * self.scale).max(0.05);
+        Camera {
+            x: 340.5 + relative.x / self.scale - f64::from(self.width) / (2. * zoom),
+            y: 345.5 + relative.y / self.scale - f64::from(self.height) / (2. * zoom),
+            zoom,
+        }
+    }
+}
+
+// The timer belongs to the mounted map. Leaving Overview cancels it.
+fn radar_tick(cx: Scope, tick: Signal<u32>, camera: Signal<Camera>, open: Signal<bool>) {
+    let Some(client) = cx.context::<ServiceClient>() else {
+        return;
+    };
+    let prior = camera.peek().ok();
+    let owner = cx.clone();
+    let _ = client.call(
+        &cx,
+        ServiceOperation::Timer { delay_ms: 80 },
+        move |result| {
+            if result.is_err() || !owner.is_alive() {
+                return;
+            }
+            if !open.get() && camera.peek().ok() == prior {
+                let _ = tick.update(|n| *n = (*n + 1) % 30);
+            }
+            radar_tick(owner.clone(), tick.clone(), camera.clone(), open.clone());
+        },
+    );
+}
+
+fn radar(st: &AtlasState) -> View {
+    let st = st.clone();
+    Node::component("AtlasRadar", move |cx| {
+        let tick = cx.signal(9u32);
+        radar_tick(
+            cx,
+            tick.clone(),
+            st.map_camera.clone(),
+            st.cmd_open.open.clone(),
+        );
+        let camera = st.map_camera.clone();
+        let viewport = st.viewport.clone();
+        dynamic(move || {
+            let stage = MapStage::new(Deck::new(viewport.get()));
+            Node::widget(Widget::Canvas)
+                .role("presentation")
+                .drawing(crate::svg_map::radar_scene(f64::from(tick.get()) / 30.))
+                .camera(stage.camera(camera.get()))
+                .style(
+                    Style::column()
+                        .absolute()
+                        .left(Length::Px(0.))
+                        .top(Length::Px(0.))
+                        .width_percent(100.)
+                        .height(stage.height),
+                )
+        })
+    })
+}
+
+fn notify_export(st: &AtlasState, success: bool) {
+    let msg = if success {
+        "✓ فایل خروجی CSV با موفقیت دانلود شد"
+    } else {
+        "ذخیره فایل CSV انجام نشد"
+    };
+    let _ = st.toast.set(Some(msg.into()));
+    if let Some(client) = st.owner.context::<ServiceClient>() {
+        let toast = st.toast.clone();
+        let _ = client.call(
+            &st.owner,
+            ServiceOperation::Timer { delay_ms: 2500 },
+            move |_| {
+                let _ = toast.set(None);
+            },
+        );
+    }
+}
+
+fn trigger_export(st: &AtlasState) {
     let tab_name = match st.view.get() {
         ViewTab::Overview => "overview",
         ViewTab::Authenticity => "authenticity",
         ViewTab::Recovery => "recovery",
     };
-    let toast_sig = st.toast.clone();
-    if let Some(svc) = cx.context::<ServiceClient>() {
-        let _ = svc.call(
-            cx,
+    let Some(svc) = st.owner.context::<ServiceClient>() else {
+        return notify_export(st, false);
+    };
+    // Downloads started in the command palette must outlive the modal.
+    let result = st.clone();
+    if svc
+        .call(
+            &st.owner,
             ServiceOperation::FileDownload {
                 name: format!("atlas-{tab_name}.csv"),
                 mime: "text/csv;charset=utf-8".into(),
-                bytes: csv.into_bytes(),
+                bytes: build_csv().into_bytes(),
             },
-            move |res| {
-                let msg = if res.is_ok() {
-                    "✓ فایل خروجی CSV با موفقیت دانلود شد"
-                } else {
-                    "✓ خروجی CSV آماده شد (نسخه دسکتاپ)"
-                };
-                let _ = toast_sig.set(Some(msg.into()));
-            },
-        );
-    } else {
-        let _ = st.toast.set(Some("✓ فایل خروجی CSV آماده شد".into()));
+            move |res| notify_export(&result, res.is_ok()),
+        )
+        .is_err()
+    {
+        notify_export(st, false);
     }
 }
 
@@ -196,7 +350,7 @@ fn range_pills(p: Palette, current: TimeRange, target: Signal<TimeRange>) -> Vie
         .style(
             Style::row()
                 .gap(3.)
-                .padding(3.)
+                .padding(4.)
                 .radius(12.)
                 .background(p.bg1)
                 .border(1., p.border),
@@ -204,7 +358,25 @@ fn range_pills(p: Palette, current: TimeRange, target: Signal<TimeRange>) -> Vie
         .children(buttons)
 }
 
-fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
+fn render_dock(st: &AtlasState, p: Palette) -> View {
+    let deck = st.deck();
+    let mobile = deck.mobile;
+    let axis = || {
+        if mobile {
+            Style::row()
+        } else {
+            Style::column()
+        }
+    };
+    let nav_size = if mobile {
+        ((deck.width - 92.) / 6.).clamp(28., 44.)
+    } else {
+        48.
+    };
+    let mini_size = nav_size.min(40.);
+    let height = (deck.height - 36.).max(1.);
+    let nav_y = (height - 164. - 136. + 44.) / 2. + 7.;
+    let footer_y = height - 144.;
     let cur = st.view.get();
     let dock_btn =
         |id: &str, label: &'static str, icon: DockIcon, target: ViewTab, tip_y: f32| -> View {
@@ -214,8 +386,8 @@ fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
             let tip_leave = st.dock_tip.clone();
             let icon_color = if active { p.cyan } else { p.txt2 };
             let mut style = Style::column()
-                .width(48.)
-                .height(48.)
+                .width(nav_size)
+                .height(nav_size)
                 .radius(15.)
                 .padding(0.)
                 .align(Align::Center)
@@ -251,7 +423,7 @@ fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
                 })
                 .children(vec![icon_canvas(icon, 21., icon_color)])];
 
-            if active {
+            if active && !mobile {
                 row_children.push(
                     Node::new(Kind::Div).style(
                         Style::column()
@@ -285,8 +457,8 @@ fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
             .label(label)
             .style(
                 Style::column()
-                    .width(40.)
-                    .height(40.)
+                    .width(mini_size)
+                    .height(mini_size)
                     .radius(12.)
                     .padding(0.)
                     .background(p.bg1)
@@ -332,33 +504,36 @@ fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
         .children(vec![icon_canvas(DockIcon::Layers, 22., 0xFFFFFF)]);
 
     let nav = Node::new(Kind::Div)
-        .style(Style::column().gap(10.).align(Align::Center))
+        .style(
+            axis()
+                .gap(if mobile { 3. } else { 10. })
+                .align(Align::Center),
+        )
         .children(vec![
             dock_btn(
                 "nav-overview",
                 "در یک نگاه (نقشه فضایی)",
                 DockIcon::Overview,
                 ViewTab::Overview,
-                325.,
+                nav_y,
             ),
             dock_btn(
                 "nav-authenticity",
                 "اصالت بیمه‌نامه",
                 DockIcon::ShieldCheck,
                 ViewTab::Authenticity,
-                383.,
+                nav_y + 58.,
             ),
             dock_btn(
                 "nav-recovery",
                 "بازیافت و شبیه‌ساز",
                 DockIcon::Recovery,
                 ViewTab::Recovery,
-                441.,
+                nav_y + 116.,
             ),
         ]);
 
     let cmd_open = st.cmd_open.clone();
-    let export_cx = cx.clone();
     let export_st = st.clone();
     let dark_sig = st.dark.clone();
     let theme_icon = if p.dark {
@@ -368,36 +543,54 @@ fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
     };
 
     let footer = Node::new(Kind::Div)
-        .style(Style::column().gap(8.).align(Align::Center))
+        .style(
+            axis()
+                .gap(if mobile { 3. } else { 8. })
+                .align(Align::Center),
+        )
         .children(vec![
             mini_btn(
                 "dock-search",
                 "جستجوی سریع (Ctrl+K)",
                 DockIcon::Search,
-                688.,
+                footer_y,
                 Box::new(move |_| cmd_open.show()),
             ),
             mini_btn(
                 "dock-export",
                 "دانلود خروجی CSV",
                 DockIcon::Download,
-                736.,
-                Box::new(move |_| trigger_export(&export_cx, &export_st)),
+                footer_y + 48.,
+                Box::new(move |_| trigger_export(&export_st)),
             ),
             mini_btn(
                 "dock-theme",
                 "تغییر تم شب / روز",
                 theme_icon,
-                784.,
+                footer_y + 96.,
                 Box::new(move |_| {
                     let _ = dark_sig.update(|d| *d = !*d);
                 }),
             ),
         ]);
 
-    let mut dock_children = vec![brand, nav, footer];
-    if let Some((tip_text, tip_y)) = st.dock_tip.get() {
-        dock_children.push(
+    let reverse = |mut view: View| {
+        if mobile {
+            view.children.reverse();
+        }
+        view
+    };
+    let mut dock_children = if mobile {
+        vec![reverse(footer), reverse(nav), brand]
+    } else {
+        vec![brand, nav, footer]
+    };
+    let tip = st.dock_tip.clone();
+    if !mobile {
+        dock_children.push(dynamic(move || {
+            let Some((tip_text, tip_y)) = tip.get() else {
+                return Node::fragment(vec![]);
+            };
             Node::text(tip_text).style(
                 Style::column()
                     .absolute()
@@ -414,25 +607,50 @@ fn render_dock(cx: &Scope, st: &AtlasState, p: Palette) -> View {
                     .font_weight(700)
                     .text_direction(TextDirection::RightToLeft)
                     .shadow(p.shadow_float, 14., (0., 6.)),
-            ),
-        );
+            )
+        }));
     }
 
     Node::new(Kind::Div)
         .id("dock-rail")
+        .overlay(true)
         .style(
-            Style::column()
-                .width(72.)
-                .min_height(845.)
-                .padding_edges(Insets::new(14., 0., 14., 0.))
-                .radius(22.)
-                .background(p.glass_strong)
-                .border(1., p.border)
-                .shadow(p.shadow_float, 18., (0., 10.))
-                .align(Align::Center)
-                .justify(Justify::SpaceBetween),
+            (if mobile {
+                axis()
+                    .width((deck.width - 24.).max(1.))
+                    .height(64.)
+                    .left(Length::Px(12.))
+                    .top(Length::Px(deck.height - 76.))
+                    .padding_edges(Insets::new(0., 10., 0., 10.))
+            } else {
+                axis()
+                    .width(72.)
+                    .height(height)
+                    .right(Length::Px(18.))
+                    .top(Length::Px(18.))
+                    .padding_edges(Insets::new(15., 0., 15., 0.))
+            })
+            .gap(0.)
+            .radius(22.)
+            .background(p.glass_strong)
+            .border(1., p.border)
+            .shadow(p.shadow_float, 18., (0., 10.))
+            .align(Align::Center)
+            .justify(Justify::SpaceBetween),
         )
         .children(dock_children)
+}
+
+fn rtl_grid(columns: usize, gap: f32, mut items: Vec<View>) -> View {
+    while !items.len().is_multiple_of(columns) {
+        items.push(Node::new(Kind::Div));
+    }
+    for row in items.chunks_mut(columns) {
+        row.reverse();
+    }
+    Node::new(Kind::Div)
+        .style(Style::grid(columns as u16).gap(gap))
+        .children(items)
 }
 
 fn render_overview(st: &AtlasState, p: Palette) -> View {
@@ -441,8 +659,8 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
     let def = range.is_default();
     let lens = st.map_lens.get();
     let prov_id = st.selected_prov.get();
-    let hov_info = st.hovered_prov.get();
-    let hov_id = hov_info.map(|(id, _, _)| id);
+    let deck = st.deck();
+    let stage = MapStage::new(deck);
     let src = find_province(&prov_id);
     let sc = |v: i64| -> i64 {
         if def {
@@ -457,7 +675,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
         Node::new(Kind::Div)
             .style(
                 Style::column()
-                    .grow(1.)
+                    .min_height(67.)
                     .padding_edges(Insets::new(10., 12., 10., 12.))
                     .gap(4.)
                     .radius(14.)
@@ -508,18 +726,24 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
     let ov_rec = format!("{} ریال", fmt_short(3e6 * f));
 
     let kpi_strip = Node::new(Kind::Div)
-        .style(
-            Style::row()
-                .gap(8.)
-                .padding_edges(Insets::new(0., 20., 0., 20.)),
-        )
-        .children(vec![
-            kpi_chip("مشمول بازیافت", ov_rec, "↑ ۰.۷٪", true),
-            kpi_chip("زمان رسیدگی", ov_time, "↓ ۰.۷٪", false),
-            kpi_chip("کل پرداختی", ov_paid, "↓ ۰.۷٪", false),
-            kpi_chip("معوق", ov_pnd, "↓ ۰.۷٪", false),
-            kpi_chip("پرونده ثبت‌شده", ov_reg, "↑ ۰.۷٪", true),
-        ]);
+        .style(Style::column().padding_edges(Insets::new(0., 20., 9., 20.)))
+        .children(vec![rtl_grid(
+            if deck.mobile {
+                2
+            } else if deck.stacked {
+                3
+            } else {
+                5
+            },
+            8.,
+            vec![
+                kpi_chip("پرونده ثبت‌شده", ov_reg, "↑ ۰.۷٪", true),
+                kpi_chip("معوق", ov_pnd, "↓ ۰.۷٪", false),
+                kpi_chip("کل پرداختی", ov_paid, "↓ ۰.۷٪", false),
+                kpi_chip("زمان رسیدگی", ov_time, "↓ ۰.۷٪", false),
+                kpi_chip("مشمول بازیافت", ov_rec, "↑ ۰.۷٪", true),
+            ],
+        )]);
 
     // Map top HUD with real composed Ctrl K Search Pill Button
     let cmd_open = st.cmd_open.clone();
@@ -557,12 +781,12 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
             Node::text("جستجوی سریع استان...").style(rtl_text(12.0, p.txt2, 500)),
         ]);
 
-    let map_hud_top = Node::new(Kind::Div)
+    let mut map_hud_top = Node::new(Kind::Div)
         .style(
             Style::row()
                 .justify(Justify::SpaceBetween)
                 .align(Align::Center)
-                .padding_edges(Insets::new(16., 20., 10., 20.))
+                .padding_edges(Insets::new(16., 20., 16., 20.))
                 .wrap()
                 .gap(10.),
         )
@@ -577,49 +801,59 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                 .style(Style::row().gap(8.).align(Align::Center))
                 .children(vec![
                     delta_badge(p, "● پایش فعال".into(), true),
-                    Node::text("اطلس زنده پرونده‌های ایران").style(rtl_text(18.5, p.txt1, 800)),
+                    Node::text("اطلس زنده پرونده‌های ایران").style(rtl_text(18., p.txt1, 800)),
                 ]),
         ]);
 
+    if stage.width < 770. {
+        map_hud_top.children.reverse();
+        map_hud_top.style = Style::column()
+            .gap(12.)
+            .align(Align::End)
+            .padding_edges(Insets::new(16., 20., 16., 20.));
+        let controls = &mut map_hud_top.children[1];
+        if stage.width < 480. {
+            controls.children.reverse();
+            controls.style = Style::column().gap(8.).align(Align::End);
+        }
+    }
+
     // Interactive 31-Province Iran Map Canvas with Hover Tooltip
-    let map_scene = build_iran_map_scene(p, lens, &prov_id, hov_id);
-    let cam = st.map_camera.get();
+    let map_scene = build_iran_map_scene(p, lens, &prov_id);
     let pick_scene = map_scene.clone();
     let pick_cam = st.map_camera.clone();
     let pick_prov = st.selected_prov.clone();
     let hov_prov = st.hovered_prov.clone();
 
+    let camera = st.map_camera.clone();
+    let pick = move |x, y| {
+        pick_scene
+            .hit_where(stage.camera(pick_cam.get()), x, y, |id| {
+                (100..131).contains(&id)
+            })
+            .and_then(province_id_from_shape)
+    };
+    let pan = st.map_camera.clone();
     let map_canvas = Node::widget(Widget::Canvas)
-        .drawing(map_scene)
         .id("iran-map-canvas")
         .label("نقشه تعاملی ۳۱ استان ایران")
-        .camera(cam)
         .style(
             Style::column()
                 .width_percent(100.)
-                .height(585.)
-                .radius(16.)
+                .height(stage.height)
+                .retain_backdrop()
                 .cursor(Cursor::Grab)
                 .clip(),
         )
         .on_canvas(move |ev| match ev {
             CanvasEvent::Pick { x, y } => {
-                if let Some(shape_id) = pick_scene.hit(pick_cam.get(), x, y) {
-                    if let Some(pid) = province_id_from_shape(shape_id) {
-                        let cur = pick_prov.get();
-                        let next = if cur == pid {
-                            "all".to_owned()
-                        } else {
-                            pid.to_owned()
-                        };
-                        let _ = pick_prov.set(next);
-                    }
+                if let Some(pid) = pick(x, y) {
+                    let _ =
+                        pick_prov.set(if pick_prov.get() == pid { "all" } else { pid }.to_owned());
                 }
             }
             CanvasEvent::Hover { x, y } => {
-                let hit_pid = pick_scene
-                    .hit(pick_cam.get(), x, y)
-                    .and_then(province_id_from_shape);
+                let hit_pid = pick(x, y);
                 let next = hit_pid.map(|pid| (pid, x as f32, y as f32));
                 let cur = hov_prov.get();
                 let changed = match (cur, next) {
@@ -639,66 +873,106 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                 }
             }
             CanvasEvent::Pan { dx, dy } => {
-                let _ = pick_cam.update(|c| c.pan(dx, dy));
+                if hov_prov.get().is_some() {
+                    let _ = hov_prov.set(None);
+                }
+                let _ = pan.update(|c| c.pan(dx, dy));
             }
             CanvasEvent::Zoom { x, y, factor } => {
-                let _ = pick_cam.update(|c| {
-                    c.zoom_at(x, y, factor);
-                    c.zoom = c.zoom.clamp(0.55, 1.8);
+                let _ = pan.update(|c| {
+                    let factor = (c.zoom * factor).clamp(0.85, 1.8) / c.zoom;
+                    c.zoom_at(
+                        x - f64::from(stage.width) * 0.5,
+                        y - f64::from(stage.height) * 0.5,
+                        factor,
+                    );
                 });
             }
         });
 
-    // Floating Spatial Tooltip on Province Hover
-    let mut map_stage_children = vec![map_canvas];
-    if let Some((hpid, hx, hy)) = hov_info {
+    let map_canvas = dynamic(move || {
+        map_canvas
+            .clone()
+            .drawing(map_scene.clone())
+            .camera(stage.camera(camera.get()))
+    });
+
+    let hovered = st.hovered_prov.clone();
+    let hover_camera = st.map_camera.clone();
+    let hover_id = st.hover_id.clone();
+    let selected = prov_id.clone();
+    let highlight = dynamic(move || {
+        let Some(pid) = hover_id.get() else {
+            return Node::fragment(vec![]);
+        };
+        if pid == selected {
+            return Node::fragment(vec![]);
+        }
+        let drawing = crate::svg_map::province_highlight(p, lens, pid);
+        Node::widget(Widget::Canvas)
+            .role("presentation")
+            .drawing(drawing)
+            .camera(stage.camera(hover_camera.get()))
+            .style(
+                Style::column()
+                    .absolute()
+                    .left(Length::Px(0.))
+                    .top(Length::Px(0.))
+                    .width_percent(100.)
+                    .height(stage.height),
+            )
+    });
+    let tooltip = dynamic(move || {
+        let Some((hpid, hx, hy)) = hovered.get() else {
+            return Node::fragment(vec![]);
+        };
         let hm = find_province(hpid);
         let hcases = ((hm.cases as f64) * f).round().max(1.0) as i64;
-        let tx = (hx + 16.).clamp(12., 660.);
-        let ty = (hy - 86.).clamp(12., 420.);
-        map_stage_children.push(
-            Node::new(Kind::Div)
-                .id("map-hover-tooltip")
-                .style(
-                    Style::column()
-                        .absolute()
-                        .left(Length::Px(tx))
-                        .top(Length::Px(ty))
-                        .z_index(60)
-                        .min_width(180.)
-                        .padding_edges(Insets::new(11., 14., 11., 14.))
-                        .gap(4.)
-                        .radius(14.)
-                        .background(p.glass_strong)
-                        .border(1., p.border_hi)
-                        .shadow(p.shadow_float, 16., (0., 8.)),
-                )
-                .children(vec![
-                    Node::new(Kind::Div)
-                        .style(
-                            Style::row()
-                                .justify(Justify::SpaceBetween)
-                                .align(Align::Center),
-                        )
-                        .children(vec![
-                            Node::text(format!("{}٪", to_fa(&hm.share.to_string())))
-                                .style(rtl_text(11.0, p.cyan, 800)),
-                            Node::text(hm.fa).style(rtl_text(13.5, p.txt1, 800)),
-                        ]),
-                    Node::text(format!("تعداد پرونده: {}", to_fa(&hcases.to_string())))
-                        .style(rtl_text(11.5, p.txt2, 600)),
-                    Node::text("کلیک برای تحلیل کامل استان").style(rtl_text(10.5, p.txt3, 400)),
-                ]),
-        );
-    }
-
+        let tx = (hx + 14.).clamp(10., (stage.width - 190.).max(10.));
+        let ty = (hy - 82.).max(2.);
+        Node::new(Kind::Div)
+            .id("map-hover-tooltip")
+            .style(
+                Style::column()
+                    .absolute()
+                    .left(Length::Px(tx))
+                    .top(Length::Px(ty))
+                    .z_index(60)
+                    .width(175.)
+                    .min_height(90.)
+                    .padding_edges(Insets::new(11., 14., 11., 14.))
+                    .gap(4.)
+                    .radius(14.)
+                    .background(p.glass_strong)
+                    .border(1., p.border_hi)
+                    .shadow(p.shadow_float, 16., (0., 8.)),
+            )
+            .children(vec![
+                Node::new(Kind::Div)
+                    .style(
+                        Style::row()
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Center),
+                    )
+                    .children(vec![
+                        Node::text(format!("{}٪", to_fa(&hm.share.to_string())))
+                            .style(rtl_text(11.0, p.cyan, 800)),
+                        Node::text(hm.fa).style(rtl_text(13.5, p.txt1, 800)),
+                    ]),
+                Node::text(format!("تعداد پرونده: {}", to_fa(&hcases.to_string())))
+                    .style(rtl_text(11.5, p.txt2, 600)),
+                Node::text("کلیک برای تحلیل کامل استان").style(rtl_text(10.5, p.txt3, 400)),
+            ])
+    });
     let map_stage = Node::new(Kind::Div)
-        .style(
-            Style::column()
-                .width_percent(100.)
-                .padding_edges(Insets::new(0., 16., 0., 16.)),
-        )
-        .children(map_stage_children);
+        .style(Style::column().width_percent(100.).gap(0.))
+        .children(vec![
+            crate::atmosphere::map_glow(),
+            map_canvas,
+            highlight,
+            radar(st),
+            tooltip,
+        ]);
 
     // Bottom HUD: lens pills + 5-stop heat scale + zoom controls
     let mut lens_btns = Vec::new();
@@ -762,7 +1036,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                 .value("↺")
                 .style(z_btn_style.clone())
                 .on_click(move |_| {
-                    let _ = z_reset_cam.set(default_map_camera());
+                    let _ = z_reset_cam.set(Camera::default());
                     let _ = z_reset_prov.set("all".into());
                 }),
             Node::widget(Widget::Button)
@@ -771,7 +1045,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                 .value("−")
                 .style(z_btn_style.clone())
                 .on_click(move |_| {
-                    let _ = z_out_cam.update(|c| c.zoom = (c.zoom - 0.14).max(0.55));
+                    let _ = z_out_cam.update(|c| c.zoom = (c.zoom - 0.2).max(0.85));
                 }),
             Node::widget(Widget::Button)
                 .id("map-zoom-in")
@@ -779,7 +1053,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                 .value("+")
                 .style(z_btn_style)
                 .on_click(move |_| {
-                    let _ = z_in_cam.update(|c| c.zoom = (c.zoom + 0.14).min(1.6));
+                    let _ = z_in_cam.update(|c| c.zoom = (c.zoom + 0.2).min(1.8));
                 }),
         ]);
 
@@ -818,17 +1092,17 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                     .width(96.)
                     .height(8.)
                     .radius(999.)
-                    .gradient_linear(270., heat_stops),
+                    .gradient_linear(90., heat_stops),
             ),
             Node::text("کمترین").style(rtl_text(10.5, p.txt2, 500)),
         ]);
 
-    let map_hud_bottom = Node::new(Kind::Div)
+    let mut map_hud_bottom = Node::new(Kind::Div)
         .style(
             Style::row()
                 .justify(Justify::SpaceBetween)
                 .align(Align::Center)
-                .padding_edges(Insets::new(10., 20., 16., 20.))
+                .padding_edges(Insets::new(5., 18., 16., 18.))
                 .wrap()
                 .gap(8.),
         )
@@ -839,17 +1113,28 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
             lens_bar,
         ]);
 
+    if stage.width < 630. {
+        map_hud_bottom.children.reverse();
+        map_hud_bottom.style = Style::column()
+            .gap(8.)
+            .align(Align::End)
+            .padding_edges(Insets::new(5., 18., 16., 18.));
+        map_hud_bottom.children[1].style = Style::row()
+            .gap(8.)
+            .width_percent(100.)
+            .justify(Justify::End)
+            .wrap();
+    }
     let map_card = Node::new(Kind::Div)
         .style(
             Style::column()
                 .grow(1.)
-                .min_height(845.)
-                .gap(8.)
+                .width(stage.width + 2.)
+                .gap(0.)
                 .radius(24.)
-                .background(p.bg1)
+                .background(rgba(p.bg1, 210))
                 .border(1., p.border)
-                .shadow(p.shadow_float, 18., (0., 10.))
-                .justify(Justify::SpaceBetween),
+                .padding(1.),
         )
         .children(vec![map_hud_top, kpi_strip, map_stage, map_hud_bottom]);
 
@@ -906,6 +1191,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
     );
 
     let share_gauge = Node::widget(Widget::Canvas)
+        .role("presentation")
         .drawing(ring_gauge_scene(
             66.0,
             src.share as f64,
@@ -918,6 +1204,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
         .style(Style::column().width(66.).height(66.));
 
     let status_donut = Node::widget(Widget::Canvas)
+        .role("presentation")
         .drawing(three_seg_donut_scene(
             66.0,
             p1,
@@ -934,7 +1221,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
             .style(
                 Style::row()
                     .grow(1.)
-                    .padding(11.)
+                    .padding(12.)
                     .gap(8.)
                     .radius(15.)
                     .background(p.bg1)
@@ -971,7 +1258,11 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
     };
 
     let inspector_hero = Node::new(Kind::Div)
-        .style(glass_panel(p, 18.))
+        .style(
+            glass_panel(p, 18.)
+                .padding_edges(Insets::new(14., 21., 18., 21.))
+                .min_height(260.),
+        )
         .children(vec![
             Node::new(Kind::Div)
                 .style(
@@ -981,7 +1272,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                 )
                 .children(insp_top_children),
             Node::new(Kind::Div)
-                .style(Style::row().gap(10.))
+                .style(Style::grid(2).gap(10.))
                 .children(vec![
                     gauge_card(
                         status_donut,
@@ -997,7 +1288,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                     ),
                 ]),
             Node::new(Kind::Div)
-                .style(Style::row().gap(10.))
+                .style(Style::grid(2).gap(10.))
                 .children(vec![
                     hi_stat("بیشترین نوع حواله", src.pay_type),
                     hi_stat("مهمترین علت حادثه", src.cause),
@@ -1020,7 +1311,11 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
     };
 
     let status_bars = Node::new(Kind::Div)
-        .style(glass_panel(p, 16.))
+        .style(
+            glass_panel(p, 16.)
+                .padding_edges(Insets::new(15., 19., 15., 19.))
+                .min_height(150.),
+        )
         .children(vec![
             st_row("معوق", pnd, p1, 0x8B5CF6, 0xA78BFA),
             st_row("علی‌الحساب", adv, p2, 0x10B981, 0x34D399),
@@ -1059,11 +1354,11 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
         let base_style = Style::column()
             .grow(1.)
             .padding(14.)
-            .gap(6.)
+            .min_height(96.)
+            .gap(5.)
             .radius(16.)
             .background(p.glass)
-            .border(1., p.border)
-            .shadow(p.shadow_float, 14., (0., 6.));
+            .border(1., p.border);
         if let Some(tab) = goto {
             let v_sig = st.view.clone();
             Node::new(Kind::Div)
@@ -1091,7 +1386,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
         .style(Style::column().gap(10.))
         .children(vec![
             Node::new(Kind::Div)
-                .style(Style::row().gap(10.))
+                .style(Style::grid(2).gap(10.))
                 .children(vec![
                     dive_card(
                         "ارزیابان",
@@ -1113,7 +1408,7 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
                     ),
                 ]),
             Node::new(Kind::Div)
-                .style(Style::row().gap(10.))
+                .style(Style::grid(2).gap(10.))
                 .children(vec![
                     dive_card(
                         "بازیافت",
@@ -1137,15 +1432,153 @@ fn render_overview(st: &AtlasState, p: Palette) -> View {
         ]);
 
     let inspector_col = Node::new(Kind::Div)
-        .style(Style::column().width(400.).gap(14.))
+        .style(
+            Style::column()
+                .width(if deck.stacked { deck.content } else { 410. })
+                .gap(14.),
+        )
         .children(vec![inspector_hero, status_bars, deep_dive]);
 
+    deck.pair(inspector_col, map_card)
+}
+
+fn list_body(
+    offset: &Signal<f64>,
+    label: &'static str,
+    height: f32,
+    extent: f32,
+    content: View,
+) -> View {
+    if extent <= height {
+        return content;
+    }
+    scroll_view_with_label(
+        ScrollState {
+            offset: offset.clone(),
+            viewport: f64::from(height),
+            extent: f64::from(extent),
+        },
+        content,
+        label,
+    )
+}
+
+fn ranked_list(offset: &Signal<f64>, label: &'static str, items: Vec<View>) -> View {
+    list_body(
+        offset,
+        label,
+        360.,
+        (items.len() as f32 * 70. - 10.).max(0.),
+        Node::new(Kind::Div)
+            .style(
+                Style::column()
+                    .gap(10.)
+                    .padding_edges(Insets::new(0., 0., 0., 4.)),
+            )
+            .children(items),
+    )
+}
+
+// Keep the heading visible while the rows scroll independently.
+fn table(
+    deck: Deck,
+    p: Palette,
+    offset: &Signal<f64>,
+    label: &'static str,
+    mut rows: Vec<View>,
+) -> View {
+    let width = if deck.stacked {
+        deck.content
+    } else {
+        (deck.content - 18.) * 0.58
+    } - 42.;
+    let compact = width < 525.;
+    let pad = if compact { 2. } else { 12. };
+    let available = (width - 2. * pad).max(1.);
+    let columns: &[f32] = if rows[0].children.len() == 7 {
+        &[0.09, 0.12, 0.175, 0.175, 0.13, 0.24, 0.07]
+    } else {
+        &[0.13, 0.15, 0.2, 0.16, 0.29, 0.07]
+    };
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.style = row
+            .style
+            .clone()
+            .height(if i == 0 { 40. } else { 43. })
+            .gap(0.)
+            .padding_edges(Insets::new(0., pad, 0., pad))
+            .align(Align::Center)
+            .radius(0.);
+        for (index, (cell, part)) in row.children.iter_mut().zip(columns).enumerate() {
+            let width = available * part;
+            let mut style = cell.style.clone().grow(0.);
+            if compact {
+                style = style
+                    .font_size(if index == 0 { 8. } else { 9.5 })
+                    .line_height(13.)
+                    .padding(0.);
+            }
+            if index == 0 && i > 0 {
+                cell.style = style;
+                *cell = Node::new(Kind::Div)
+                    .style(Style::column().width(width).align(Align::End))
+                    .children(vec![cell.clone()]);
+            } else {
+                cell.style = style.width(width);
+            }
+        }
+        if i > 0 {
+            row.style.border = None;
+            row.style.background = None;
+            row.id = Some(format!(
+                "{}-row-{i}",
+                if columns.len() == 7 { "rec" } else { "auth" }
+            ));
+        }
+        row.children.push(
+            Node::new(Kind::Div).style(
+                Style::column()
+                    .absolute()
+                    .left(Length::Px(0.))
+                    .bottom(Length::Px(0.))
+                    .width_percent(100.)
+                    .height(1.)
+                    .background(p.border),
+            ),
+        );
+    }
+    let head = rows.remove(0);
+    let extent = rows.len() as f32 * 43.;
     Node::new(Kind::Div)
-        .style(Style::row().gap(18.).align(Align::Start))
-        .children(vec![inspector_col, map_card])
+        .style(Style::column().gap(0.))
+        .children(vec![
+            head,
+            list_body(
+                offset,
+                label,
+                310.,
+                extent,
+                Node::new(Kind::Div)
+                    .style(Style::column().gap(0.))
+                    .children(rows),
+            ),
+        ])
+}
+
+fn panel_style(p: Palette) -> Style {
+    glass_panel(p, 18.)
+        .padding_edges(Insets::new(19., 21., 19., 21.))
+        .gap(14.)
 }
 
 fn render_authenticity(st: &AtlasState, p: Palette) -> View {
+    let deck = st.deck();
+    let wave_width = (if deck.stacked {
+        deck.content
+    } else {
+        (deck.content - 18.) * 0.675
+    } - 46.)
+        .max(1.);
     let range = st.auth_range.get();
     let rf = range.factor();
     let branch = st.auth_branch.get();
@@ -1164,10 +1597,15 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
         .children(vec![
             range_pills(p, range, st.auth_range.clone()),
             Node::new(Kind::Div)
-                .style(Style::column().gap(2.).align(Align::End))
+                .style(
+                    Style::column()
+                        .gap(0.)
+                        .max_width(deck.content)
+                        .align(Align::End),
+                )
                 .children(vec![
                     Node::text("آزمایشگاه تحلیلی اصالت بیمه‌نامه")
-                        .style(rtl_text(21.0, p.txt1, 800)),
+                        .style(rtl_text(21.0, p.txt1, 800).line_height(33.)),
                     Node::text("روند ماهانه صدور، ترکیب مراجع قضایی-انتظامی و مقایسه شعب")
                         .style(rtl_text(12.0, p.txt2, 400)),
                 ]),
@@ -1211,74 +1649,89 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
             ])
     };
 
-    let sel_month = st.auth_month.get();
-    let wave_scene = auth_wave_scene(p, mult, def, sel_month);
-    let wave_hit_scene = wave_scene.clone();
-    let wave_month_sig = st.auth_month.clone();
-    let wave_canvas = Node::widget(Widget::Canvas)
-        .drawing(wave_scene)
-        .id("auth-wave-canvas")
-        .label("نمودار روند ماهانه اصالت بیمه‌نامه")
-        .style(
-            Style::column()
-                .width(700.)
-                .height(195.)
-                .cursor(Cursor::Pointer)
-                .clip(),
-        )
-        .on_canvas(move |ev| match ev {
-            CanvasEvent::Pick { x, y } | CanvasEvent::Hover { x, y } => {
-                let hit = wave_hit_scene
-                    .hit(Camera::default(), x, y)
-                    .filter(|sid| (200..212).contains(sid))
-                    .map(|sid| (sid - 200) as usize);
-                if wave_month_sig.get() != hit {
-                    let _ = wave_month_sig.set(hit);
+    let month = st.auth_month.clone();
+    let wave_box = dynamic(move || {
+        let sel_month = month.get();
+        let wave_scene = auth_wave_scene(p, mult, def, sel_month, wave_width as f64);
+        let wave_hit_scene = wave_scene.clone();
+        let wave_month_sig = month.clone();
+        let wave_canvas = Node::widget(Widget::Canvas)
+            .drawing(wave_scene)
+            .id("auth-wave-canvas")
+            .label("نمودار روند ماهانه اصالت بیمه‌نامه")
+            .style(
+                Style::column()
+                    .width(wave_width)
+                    .retain_backdrop()
+                    .height(195.)
+                    .cursor(Cursor::Pointer)
+                    .clip(),
+            )
+            .on_canvas(move |ev| match ev {
+                CanvasEvent::Pick { x, y } | CanvasEvent::Hover { x, y } => {
+                    let hit = wave_hit_scene
+                        .hit_where(Camera::default(), x, y, |id| (200..212).contains(&id))
+                        .map(|sid| (sid - 200) as usize);
+                    if wave_month_sig.get() != hit {
+                        let _ = wave_month_sig.set(hit);
+                    }
                 }
-            }
-            CanvasEvent::Leave => {
-                if wave_month_sig.get().is_some() {
-                    let _ = wave_month_sig.set(None);
+                CanvasEvent::Leave => {
+                    if wave_month_sig.get().is_some() {
+                        let _ = wave_month_sig.set(None);
+                    }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            });
 
-    let mut wave_box_children = vec![wave_canvas];
-    if let Some(idx) = sel_month {
-        let m = MONTHLY_AUTH[idx];
-        let v = if def {
-            m.value
-        } else {
-            ((m.value as f64) * mult).round().max(8.0) as i64
-        };
-        let px = (28.0 + (idx as f32) * (644.0 / 11.0) - 65.).clamp(8., 545.);
-        let py = (152.0 - (v as f32 / 210.0) * 124.0 - 58.).clamp(4., 130.);
-        wave_box_children.push(
-            Node::new(Kind::Div)
-                .style(
-                    Style::column()
-                        .absolute()
-                        .left(Length::Px(px))
-                        .top(Length::Px(py))
-                        .z_index(40)
-                        .padding_edges(Insets::new(8., 12., 8., 12.))
-                        .gap(2.)
-                        .radius(12.)
-                        .background(p.glass_strong)
-                        .border(1., p.border_hi)
-                        .shadow(p.shadow_float, 14., (0., 6.)),
-                )
-                .children(vec![
-                    Node::text(m.month).style(rtl_text(12.2, p.txt1, 800)),
-                    Node::text(format!("{} اصالت صادر شده", to_fa(&v.to_string())))
-                        .style(rtl_text(11.5, p.cyan, 800)),
-                ]),
-        );
-    }
+        let mut wave_box_children = vec![wave_canvas];
+        if let Some(idx) = sel_month {
+            let m = MONTHLY_AUTH[idx];
+            let v = if def {
+                m.value
+            } else {
+                ((m.value as f64) * mult).round().max(8.0) as i64
+            };
+            let px = ((25. + (idx as f32) * (650. / 11.)) * wave_width / 700. - 55.)
+                .clamp(10., (wave_width - 140.).max(10.));
+            let py = ((152. - (v as f32 / 210.) * 128.) * 195. / 185. - 54.).max(4.);
+            wave_box_children.push(
+                Node::new(Kind::Div)
+                    .style(
+                        Style::column()
+                            .absolute()
+                            .left(Length::Px(px))
+                            .top(Length::Px(py))
+                            .z_index(40)
+                            .padding_edges(Insets::new(8., 12., 8., 12.))
+                            .gap(2.)
+                            .radius(12.)
+                            .background(p.glass_strong)
+                            .border(1., p.border_hi)
+                            .shadow(p.shadow_float, 14., (0., 6.)),
+                    )
+                    .children(vec![
+                        Node::text(m.month).style(rtl_text(12.2, p.txt1, 800)),
+                        Node::text(format!("{} اصالت صادر شده", to_fa(&v.to_string())))
+                            .style(rtl_text(11.5, p.cyan, 800)),
+                    ]),
+            );
+        }
 
+        Node::new(Kind::Div)
+            .style(Style::column().width_percent(100.))
+            .children(wave_box_children)
+    });
     let wave_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 20.).grow(1.))
+        .style(
+            deck.panel(
+                glass_panel(p, 20.)
+                    .padding_edges(Insets::new(21., 23., 21., 23.))
+                    .justify(Justify::SpaceBetween)
+                    .min_height(340.),
+                0.675,
+            ),
+        )
         .children(vec![
             Node::new(Kind::Div)
                 .style(
@@ -1290,7 +1743,7 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                 )
                 .children(vec![
                     Node::new(Kind::Div)
-                        .style(Style::row().gap(10.).wrap())
+                        .style(Style::row().gap(12.).max_width(wave_width).wrap())
                         .children(vec![
                             mini_kpi(
                                 "زمان حادثه تا صدور",
@@ -1318,130 +1771,148 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                                 .children(vec![
                                     delta_badge(p, "↓ ۰.۷٪ نسبت به قبل".into(), false),
                                     Node::text(to_fa(&big_total.to_string()))
-                                        .style(rtl_text(36.0, p.cyan, 900)),
+                                        .style(rtl_text(36.0, p.cyan, 900).line_height(37.)),
                                 ]),
                         ]),
                 ]),
-            Node::new(Kind::Div)
-                .style(Style::column().width_percent(100.))
-                .children(wave_box_children),
+            wave_box,
         ]);
 
     // Polar Authority Card with Hover on both Ring Segments & Chips
-    let sel_auth = st.auth_authority.get();
-    let polar_scene = polar_authority_scene(p, mult, def, sel_auth);
-    let polar_hit = polar_scene.clone();
-    let polar_sig = st.auth_authority.clone();
-    let polar_canvas = Node::widget(Widget::Canvas)
-        .drawing(polar_scene)
-        .id("polar-auth-canvas")
-        .label("نمودار مراجع درخواست‌کننده")
-        .style(
-            Style::column()
-                .width(185.)
-                .height(185.)
-                .cursor(Cursor::Pointer),
-        )
-        .on_canvas(move |ev| match ev {
-            CanvasEvent::Pick { x, y } | CanvasEvent::Hover { x, y } => {
-                let hit = polar_hit
-                    .hit(Camera::default(), x, y)
-                    .filter(|sid| (300..307).contains(sid))
-                    .map(|sid| AUTHORITIES[(sid - 300) as usize].id);
-                if polar_sig.get() != hit {
-                    let _ = polar_sig.set(hit);
-                }
-            }
-            CanvasEvent::Leave => {
-                if polar_sig.get().is_some() {
-                    let _ = polar_sig.set(None);
-                }
-            }
-            _ => {}
-        });
-
-    let mut auth_chips = Vec::new();
-    for a in AUTHORITIES {
-        let v = if def {
-            a.val
-        } else {
-            ((a.val as f64) * mult).round().max(4.0) as i64
-        };
-        let active = sel_auth == Some(a.id);
-        let sig_c = st.auth_authority.clone();
-        let sig_e = st.auth_authority.clone();
-        let sig_l = st.auth_authority.clone();
-        let aid = a.id;
-        auth_chips.push(
-            Node::widget(Widget::Button)
-                .label(a.name)
-                .style(
-                    Style::row()
-                        .padding_edges(Insets::new(5., 10., 5., 10.))
-                        .gap(6.)
-                        .radius(999.)
-                        .background(if active { p.cyan_dim } else { p.bg1 })
-                        .border(1., if active { p.cyan } else { p.border })
-                        .align(Align::Center)
-                        .cursor(Cursor::Pointer),
-                )
-                .on_click(move |_| {
-                    let next = if sig_c.get() == Some(aid) {
-                        None
-                    } else {
-                        Some(aid)
-                    };
-                    let _ = sig_c.set(next);
-                })
-                .on_event(EventKind::PointerEnter, move |_| {
-                    let _ = sig_e.set(Some(aid));
-                })
-                .on_event(EventKind::PointerLeave, move |_| {
-                    if sig_l.get() == Some(aid) {
-                        let _ = sig_l.set(None);
+    let authority = st.auth_authority.clone();
+    let polar_card = dynamic(move || {
+        let sel_auth = authority.get();
+        let polar_scene = polar_authority_scene(p, mult, def, sel_auth);
+        let polar_hit = polar_scene.clone();
+        let polar_sig = authority.clone();
+        let polar_canvas = Node::widget(Widget::Canvas)
+            .drawing(polar_scene)
+            .id("polar-auth-canvas")
+            .label("نمودار مراجع درخواست‌کننده")
+            .style(
+                Style::column()
+                    .width(185.)
+                    .height(185.)
+                    .cursor(Cursor::Pointer),
+            )
+            .on_canvas(move |ev| match ev {
+                CanvasEvent::Pick { x, y } | CanvasEvent::Hover { x, y } => {
+                    let hit = polar_hit
+                        .hit(Camera::default(), x, y)
+                        .filter(|sid| (300..307).contains(sid))
+                        .map(|sid| AUTHORITIES[(sid - 300) as usize].id);
+                    if polar_sig.get() != hit {
+                        let _ = polar_sig.set(hit);
                     }
-                })
-                .children(vec![
-                    Node::text(to_fa(&v.to_string())).style(rtl_text(11.0, p.txt1, 800)),
-                    Node::text(a.name).style(rtl_text(
-                        11.0,
-                        if active { p.txt1 } else { p.txt2 },
-                        500,
-                    )),
-                    Node::new(Kind::Div).style(
+                }
+                CanvasEvent::Leave => {
+                    if polar_sig.get().is_some() {
+                        let _ = polar_sig.set(None);
+                    }
+                }
+                _ => {}
+            });
+
+        let mut auth_chips = Vec::new();
+        for a in AUTHORITIES {
+            let v = if def {
+                a.val
+            } else {
+                ((a.val as f64) * mult).round().max(4.0) as i64
+            };
+            let active = sel_auth == Some(a.id);
+            let sig_c = authority.clone();
+            let sig_e = authority.clone();
+            let sig_l = authority.clone();
+            let aid = a.id;
+            auth_chips.push(
+                Node::widget(Widget::Button)
+                    .label(a.name)
+                    .style(
+                        Style::row()
+                            .padding_edges(Insets::new(4., 8., 4., 8.))
+                            .height(27.)
+                            .gap(5.)
+                            .radius(999.)
+                            .background(if active { p.cyan_dim } else { p.bg1 })
+                            .border(1., if active { p.cyan } else { p.border })
+                            .align(Align::Center)
+                            .cursor(Cursor::Pointer),
+                    )
+                    .on_click(move |_| {
+                        let next = if sig_c.get() == Some(aid) {
+                            None
+                        } else {
+                            Some(aid)
+                        };
+                        let _ = sig_c.set(next);
+                    })
+                    .on_event(EventKind::PointerEnter, move |_| {
+                        let _ = sig_e.set(Some(aid));
+                    })
+                    .on_event(EventKind::PointerLeave, move |_| {
+                        if sig_l.get() == Some(aid) {
+                            let _ = sig_l.set(None);
+                        }
+                    })
+                    .children(vec![
+                        Node::text(to_fa(&v.to_string())).style(rtl_text(11.0, p.txt1, 800)),
+                        Node::text(a.name).style(rtl_text(
+                            11.0,
+                            if active { p.txt1 } else { p.txt2 },
+                            500,
+                        )),
+                        Node::new(Kind::Div).style(
+                            Style::column()
+                                .width(7.)
+                                .height(7.)
+                                .radius(2.)
+                                .background(a.color),
+                        ),
+                    ]),
+            );
+        }
+
+        let mut chip_rows = Vec::new();
+        for row in auth_chips.chunks(if deck.mobile { 2 } else { 3 }) {
+            chip_rows.push(
+                Node::new(Kind::Div)
+                    .style(Style::row().gap(6.).justify(Justify::End))
+                    .children(row.iter().rev().cloned().collect()),
+            );
+        }
+
+        Node::new(Kind::Div)
+            .style(
+                deck.panel(
+                    panel_style(p)
+                        .align(Align::Center)
+                        .gap(10.)
+                        .min_height(382.)
+                        .justify(Justify::SpaceBetween),
+                    0.325,
+                ),
+            )
+            .children(vec![
+                Node::new(Kind::Div)
+                    .style(
                         Style::column()
-                            .width(7.)
-                            .height(7.)
-                            .radius(2.)
-                            .background(a.color),
-                    ),
-                ]),
-        );
-    }
+                            .width_percent(100.)
+                            .gap(2.)
+                            .align(Align::End),
+                    )
+                    .children(vec![
+                        Node::text("مراجع درخواست‌کننده").style(rtl_text(15.0, p.txt1, 800)),
+                        Node::text("روی هر بخش هاور کنید").style(rtl_text(11.5, p.txt2, 400)),
+                    ]),
+                polar_canvas,
+                Node::new(Kind::Div)
+                    .style(Style::column().gap(6.).width_percent(100.))
+                    .children(chip_rows),
+            ])
+    });
 
-    let polar_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 18.).width(370.).align(Align::Center))
-        .children(vec![
-            Node::new(Kind::Div)
-                .style(
-                    Style::column()
-                        .width_percent(100.)
-                        .gap(2.)
-                        .align(Align::End),
-                )
-                .children(vec![
-                    Node::text("مراجع درخواست‌کننده").style(rtl_text(15.0, p.txt1, 800)),
-                    Node::text("روی هر بخش هاور کنید").style(rtl_text(11.5, p.txt2, 400)),
-                ]),
-            polar_canvas,
-            Node::new(Kind::Div)
-                .style(Style::row().gap(6.).wrap().justify(Justify::Center))
-                .children(auth_chips),
-        ]);
-
-    let hero_row = Node::new(Kind::Div)
-        .style(Style::row().gap(18.).align(Align::Stretch))
-        .children(vec![polar_card, wave_card]);
+    let hero_row = deck.pair(polar_card, wave_card);
 
     // Branch Leaderboard
     let mut lb_items = Vec::new();
@@ -1459,7 +1930,8 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                 .role("button")
                 .style(
                     Style::column()
-                        .padding_edges(Insets::new(10., 13., 10., 13.))
+                        .height(60.)
+                        .padding_edges(Insets::new(12., 15., 12., 15.))
                         .gap(6.)
                         .radius(13.)
                         .background(if active { p.glass_hover } else { p.bg1 })
@@ -1549,7 +2021,7 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
     );
 
     let leaderboard_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 18.).width(380.))
+        .style(deck.panel(panel_style(p), 0.42))
         .children(vec![
             Node::new(Kind::Div)
                 .style(
@@ -1558,9 +2030,7 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                         .align(Align::Center),
                 )
                 .children(lb_head_children),
-            Node::new(Kind::Div)
-                .style(Style::column().gap(8.))
-                .children(lb_items),
+            ranked_list(&st.branch_scroll, "رتبه‌بندی شعب", lb_items),
         ]);
 
     // Province Explorer (Cards / Table) with placeholder text
@@ -1576,6 +2046,7 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
         .collect();
     list.sort_by(|a, b| b.count.cmp(&a.count));
 
+    let reset_scroll = st.auth_scroll.clone();
     let q_sig = st.auth_query.clone();
     let search_input = Node::widget(Widget::TextInput)
         .id("auth-search")
@@ -1598,9 +2069,12 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                 .cursor(Cursor::Text),
         )
         .on_input(move |ev| {
+            let _ = reset_scroll.set(0.);
             let _ = q_sig.set(ev.value);
         });
 
+    let to_cards = st.auth_scroll.clone();
+    let to_table = st.auth_scroll.clone();
     let m_cards = st.auth_mode.clone();
     let m_table = st.auth_mode.clone();
     let mode_switch = Node::new(Kind::Div)
@@ -1614,15 +2088,18 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
         )
         .children(vec![
             Node::widget(Widget::Button)
+                .id("auth-table")
                 .value("جدول")
                 .style(seg_pill_btn(p, mode == AuthViewMode::Table))
                 .on_click(move |_| {
+                    let _ = to_table.set(0.);
                     let _ = m_table.set(AuthViewMode::Table);
                 }),
             Node::widget(Widget::Button)
                 .value("کارت")
                 .style(seg_pill_btn(p, mode == AuthViewMode::Cards))
                 .on_click(move |_| {
+                    let _ = to_cards.set(0.);
                     let _ = m_cards.set(AuthViewMode::Cards);
                 }),
         ]);
@@ -1630,7 +2107,7 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
     let explorer_body = if mode == AuthViewMode::Cards {
         let cards: Vec<View> = list
             .iter()
-            .take(15)
+            .take(18)
             .map(|item| {
                 let d_txt = format!(
                     "{}{}٪",
@@ -1640,7 +2117,8 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                 Node::new(Kind::Div)
                     .style(
                         Style::column()
-                            .padding(12.)
+                            .height(84.)
+                            .padding(13.)
                             .gap(6.)
                             .radius(14.)
                             .background(p.bg1)
@@ -1680,9 +2158,20 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                     ])
             })
             .collect();
-        Node::new(Kind::Div)
-            .style(Style::grid(3).gap(10.))
-            .children(cards)
+        let available = if deck.stacked {
+            deck.content
+        } else {
+            (deck.content - 18.) * 0.58
+        } - 46.;
+        let columns = ((available + 10.) / 185.).floor().max(1.) as usize;
+        let height = (cards.len().div_ceil(columns) as f32 * 94. - 10.).max(0.);
+        list_body(
+            &st.auth_scroll,
+            "استان‌ها",
+            350.,
+            height,
+            rtl_grid(columns, 10., cards),
+        )
     } else {
         let mut rows = Vec::new();
         rows.push(
@@ -1703,7 +2192,7 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                     Node::text("#").style(rtl_text(11.5, p.txt2, 700).width(28.)),
                 ]),
         );
-        for (i, item) in list.iter().take(16).enumerate() {
+        for (i, item) in list.iter().enumerate() {
             let d_txt = format!(
                 "{}{}٪",
                 if item.delta >= 0.0 { "+" } else { "-" },
@@ -1738,13 +2227,11 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                     ]),
             );
         }
-        Node::new(Kind::Div)
-            .style(Style::column().gap(6.))
-            .children(rows)
+        table(deck, p, &st.auth_scroll, "جدول اصالت", rows)
     };
 
     let explorer_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 18.).grow(1.))
+        .style(deck.panel(panel_style(p), 0.58))
         .children(vec![
             Node::new(Kind::Div)
                 .style(
@@ -1762,16 +2249,14 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
                         .style(Style::column().gap(2.).align(Align::End))
                         .children(vec![
                             Node::text("کاوشگر استانی اصالت").style(rtl_text(15.0, p.txt1, 800)),
-                            Node::text(format!("{} استان فعال", to_fa(&list.len().to_string())))
+                            Node::text(format!("{} استان", to_fa(&list.len().to_string())))
                                 .style(rtl_text(11.5, p.txt2, 400)),
                         ]),
                 ]),
             explorer_body,
         ]);
 
-    let lower_row = Node::new(Kind::Div)
-        .style(Style::row().gap(18.).align(Align::Start))
-        .children(vec![explorer_card, leaderboard_card]);
+    let lower_row = deck.pair(explorer_card, leaderboard_card);
 
     Node::new(Kind::Div)
         .style(Style::column().gap(18.))
@@ -1779,12 +2264,10 @@ fn render_authenticity(st: &AtlasState, p: Palette) -> View {
 }
 
 fn render_recovery(st: &AtlasState, p: Palette) -> View {
+    let deck = st.deck();
     let range = st.rec_range.get();
     let f = range.factor();
-    let sim_pct = st.rec_sim_pct.get();
     let total = (800e6 * f).round();
-    let done = (total * (sim_pct as f64 / 100.0)).round();
-    let wait = (total - done).max(0.0);
     let avg = (3e6 * (0.85 + f * 0.15)).round();
 
     let header = Node::new(Kind::Div)
@@ -1798,10 +2281,15 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
         .children(vec![
             range_pills(p, range, st.rec_range.clone()),
             Node::new(Kind::Div)
-                .style(Style::column().gap(2.).align(Align::End))
+                .style(
+                    Style::column()
+                        .gap(0.)
+                        .max_width(deck.content)
+                        .align(Align::End),
+                )
                 .children(vec![
                     Node::text("اتاق فرمان بازیافت و شبیه‌ساز وصول")
-                        .style(rtl_text(21.0, p.txt1, 800)),
+                        .style(rtl_text(21.0, p.txt1, 800).line_height(33.)),
                     Node::text(
                         "تحلیل مالی پرونده‌های بازیافتی، مصادیق مواد قانونی و پیش‌بینی نرخ وصول",
                     )
@@ -1809,185 +2297,220 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                 ]),
         ]);
 
-    // Simulator Hero Card with Real Draggable Widget::Slider
-    let rec_gauge = Node::widget(Widget::Canvas)
-        .drawing(ring_gauge_scene(
-            94.0,
-            sim_pct as f64,
-            p.emerald,
-            p.border,
-            &format!("{}٪", to_fa(&sim_pct.to_string())),
-            p.emerald,
-            17.0,
-        ))
-        .style(Style::column().width(94.).height(94.));
+    let rate = st.rec_sim_pct.clone();
+    let sim_card = dynamic(move || {
+        let sim_pct = rate.get();
+        let done = (total * (sim_pct as f64 / 100.)).round();
+        let wait = (total - done).max(0.);
+        let rec_gauge = Node::widget(Widget::Canvas)
+            .role("presentation")
+            .drawing(ring_gauge_scene(
+                94.0,
+                sim_pct as f64,
+                p.emerald,
+                p.border,
+                &format!("{}٪", to_fa(&sim_pct.to_string())),
+                p.emerald,
+                17.0,
+            ))
+            .style(Style::column().width(94.).height(94.).retain_backdrop());
 
-    let sim_kpi = |k: &str, v: String, col: u32| -> View {
-        Node::new(Kind::Div)
-            .style(
-                Style::column()
-                    .grow(1.)
-                    .padding_edges(Insets::new(11., 14., 11., 14.))
-                    .gap(3.)
-                    .radius(14.)
-                    .background(p.bg1)
-                    .border(1., p.border),
-            )
-            .children(vec![
-                Node::text(k).style(rtl_text(11.0, p.txt2, 500)),
-                Node::text(v).style(rtl_text(14.5, col, 800)),
-            ])
-    };
-
-    let sim_label = if sim_pct == 50 {
-        "نرخ فعلی: ۵۰٪".to_owned()
-    } else {
-        let diff = sim_pct - 50;
-        format!(
-            "شبیه‌سازی: {}٪ ({}{}٪)",
-            to_fa(&sim_pct.to_string()),
-            if diff > 0 { "+" } else { "" },
-            to_fa(&diff.to_string())
-        )
-    };
-
-    let slider_sig = st.rec_sim_pct.clone();
-    let mut slider_ctrl = ControlState {
-        min: Some(20.),
-        max: Some(95.),
-        step: Some(1.),
-        value_now: Some(sim_pct as f64),
-        ..Default::default()
-    };
-    slider_ctrl.value_text = Some(format!("{}٪", to_fa(&sim_pct.to_string())));
-
-    let live_slider = Node::widget(Widget::Slider)
-        .id("rec-sim-slider")
-        .label("شبیه‌ساز هوشمند نرخ وصول")
-        .control(slider_ctrl)
-        .value(sim_pct.to_string())
-        .style(
-            Style::column()
-                .width_percent(100.)
-                .height(32.)
-                .padding(0.)
-                .color(p.emerald)
-                .border(0., p.border)
-                .text_direction(TextDirection::RightToLeft)
-                .cursor(Cursor::Pointer),
-        )
-        .on_input(move |ev| {
-            if let Ok(v) = ev.value.trim().parse::<f64>() {
-                let _ = slider_sig.set(v.round().clamp(20., 95.) as i64);
-            }
-        });
-
-    let sim_minus = st.rec_sim_pct.clone();
-    let sim_plus = st.rec_sim_pct.clone();
-    let presets = [95_i64, 80, 65, 50, 35, 20];
-    let mut preset_btns = Vec::new();
-    preset_btns.push(
-        Node::widget(Widget::Button)
-            .id("sim-plus")
-            .value("+۵٪")
-            .style(seg_pill_btn(p, false).border(1., p.border))
-            .on_click(move |_| {
-                let _ = sim_plus.update(|v| *v = (*v + 5).min(95));
-            }),
-    );
-    for val in presets {
-        let sig = st.rec_sim_pct.clone();
-        preset_btns.push(
-            Node::widget(Widget::Button)
-                .value(format!("{}٪", to_fa(&val.to_string())))
-                .style(seg_pill_btn(p, sim_pct == val))
-                .on_click(move |_| {
-                    let _ = sig.set(val);
-                }),
-        );
-    }
-    preset_btns.push(
-        Node::widget(Widget::Button)
-            .id("sim-minus")
-            .value("−۵٪")
-            .style(seg_pill_btn(p, false).border(1., p.border))
-            .on_click(move |_| {
-                let _ = sim_minus.update(|v| *v = (*v - 5).max(20));
-            }),
-    );
-
-    let sim_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 20.).grow(1.))
-        .children(vec![
-            Node::new(Kind::Div)
-                .style(
-                    Style::row()
-                        .justify(Justify::SpaceBetween)
-                        .align(Align::Center),
-                )
-                .children(vec![
-                    rec_gauge,
-                    Node::new(Kind::Div)
-                        .style(Style::column().gap(4.).align(Align::End))
-                        .children(vec![
-                            Node::text("مجموع قابل بازیافت").style(rtl_text(12.0, p.txt2, 500)),
-                            Node::text(fmt_num(total)).style(rtl_text(34.0, p.cyan, 900)),
-                            Node::text(format!("ریال — میانگین هر پرونده: {} ریال", fmt_num(avg)))
-                                .style(rtl_text(11.5, p.txt2, 500)),
-                        ]),
-                ]),
-            Node::new(Kind::Div)
-                .style(Style::row().gap(10.))
-                .children(vec![
-                    sim_kpi("رشد نسبت به قبل", "+۰.۷٪".into(), p.cyan),
-                    sim_kpi(
-                        "در انتظار بازیافت",
-                        format!("{} ریال", fmt_num(wait)),
-                        p.amber,
-                    ),
-                    sim_kpi("بازیافت شده", format!("{} ریال", fmt_num(done)), p.emerald),
-                ]),
+        let sim_kpi = |k: &str, v: String, col: u32| -> View {
             Node::new(Kind::Div)
                 .style(
                     Style::column()
-                        .padding(14.)
-                        .gap(8.)
-                        .radius(16.)
+                        .grow(1.)
+                        .min_height(70.)
+                        .padding_edges(Insets::new(12., 14., 12., 14.))
+                        .gap(3.)
+                        .radius(14.)
                         .background(p.bg1)
-                        .border(1., p.border_hi),
+                        .border(1., p.border),
                 )
                 .children(vec![
-                    Node::new(Kind::Div)
-                        .style(
-                            Style::row()
-                                .justify(Justify::SpaceBetween)
-                                .align(Align::Center),
-                        )
-                        .children(vec![
-                            Node::text(sim_label)
-                                .id("sim-status-label")
-                                .style(rtl_text(12.2, p.emerald, 800)),
-                            Node::text("⚡ شبیه‌ساز هوشمند نرخ وصول")
-                                .style(rtl_text(12.2, p.cyan, 700)),
-                        ]),
-                    live_slider,
-                    Node::new(Kind::Div)
-                        .style(Style::row().justify(Justify::SpaceBetween))
-                        .children(vec![
-                            Node::text("۹۵٪ (هدف بهینه)").style(rtl_text(10.5, p.txt3, 500)),
-                            Node::text("۵۰٪ (وضعیت فعلی)").style(rtl_text(10.5, p.txt3, 500)),
-                            Node::text("۲۰٪ (حداقل)").style(rtl_text(10.5, p.txt3, 500)),
-                        ]),
-                    Node::new(Kind::Div)
-                        .style(Style::row().gap(5.).justify(Justify::Center).wrap())
-                        .children(preset_btns),
-                ]),
-        ]);
+                    Node::text(k).style(rtl_text(11.0, p.txt2, 500)),
+                    Node::text(v).style(rtl_text(14.5, col, 800)),
+                ])
+        };
+
+        let sim_label = if sim_pct == 50 {
+            "نرخ فعلی: ۵۰٪".to_owned()
+        } else {
+            let diff = sim_pct - 50;
+            format!(
+                "شبیه‌سازی: {}٪ ({}{}٪)",
+                to_fa(&sim_pct.to_string()),
+                if diff > 0 { "+" } else { "" },
+                to_fa(&diff.to_string())
+            )
+        };
+
+        let slider_sig = rate.clone();
+        let mut slider_ctrl = ControlState {
+            min: Some(20.),
+            max: Some(95.),
+            step: Some(1.),
+            value_now: Some(sim_pct as f64),
+            ..Default::default()
+        };
+        slider_ctrl.value_text = Some(format!("{}٪", to_fa(&sim_pct.to_string())));
+
+        let keys = rate.clone();
+        let live_slider = Node::widget(Widget::Slider)
+            .id("rec-sim-slider")
+            .label("شبیه‌ساز هوشمند نرخ وصول")
+            .control(slider_ctrl)
+            .on_key_down(move |e| {
+                let value = keys.get();
+                let next = match e.data.key.as_str() {
+                    "ArrowRight" | "ArrowDown" => value - 1,
+                    "ArrowLeft" | "ArrowUp" => value + 1,
+                    "PageUp" => value + 5,
+                    "PageDown" => value - 5,
+                    "Home" => 20,
+                    "End" => 95,
+                    _ => return,
+                };
+                let _ = keys.set(next.clamp(20, 95));
+                e.prevent_default();
+            })
+            .value(sim_pct.to_string())
+            .style(
+                Style::column()
+                    .width_percent(100.)
+                    .height(22.)
+                    .padding(0.)
+                    .color(p.emerald)
+                    .border(0., rustx::TRANSPARENT)
+                    .text_direction(TextDirection::RightToLeft)
+                    .cursor(Cursor::Pointer),
+            )
+            .on_input(move |ev| {
+                if let Ok(v) = ev.value.trim().parse::<f64>() {
+                    let next = v.round().clamp(20., 95.) as i64;
+                    if next != slider_sig.get() {
+                        let _ = slider_sig.set(next);
+                    }
+                }
+            });
+
+        let slider_track = Node::new(Kind::Div)
+            .style(Style::column().height(22.))
+            .children(vec![
+                Node::new(Kind::Div).style(
+                    Style::column()
+                        .absolute()
+                        .top(Length::Px(7.))
+                        .left(Length::Px(0.))
+                        .width_percent(100.)
+                        .height(8.)
+                        .radius(4.)
+                        .gradient_linear(90., vec![(0., p.emerald), (1., p.cyan)]),
+                ),
+                live_slider,
+            ]);
+        let preset = |text: &'static str, pct| {
+            let signal = rate.clone();
+            Node::widget(Widget::Button)
+                .value(text)
+                .style(
+                    rtl_text(10.5, p.txt3, 500)
+                        .cursor(Cursor::Pointer)
+                        .hover(HoverStyle {
+                            color: Some(p.cyan),
+                            ..Default::default()
+                        }),
+                )
+                .on_click(move |_| {
+                    let _ = signal.set(pct);
+                })
+        };
+
+        Node::new(Kind::Div)
+            .style(
+                deck.panel(
+                    glass_panel(p, 20.)
+                        .padding_edges(Insets::new(23., 25., 23., 25.))
+                        .gap(16.),
+                    0.55,
+                ),
+            )
+            .children(vec![
+                Node::new(Kind::Div)
+                    .style(
+                        Style::row()
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Center)
+                            .wrap(),
+                    )
+                    .children(vec![
+                        rec_gauge,
+                        Node::new(Kind::Div)
+                            .style(Style::column().gap(4.).align(Align::End))
+                            .children(vec![
+                                Node::text("مجموع قابل بازیافت").style(rtl_text(12.0, p.txt2, 500)),
+                                Node::text(fmt_num(total))
+                                    .style(rtl_text(32.0, p.cyan, 900).line_height(36.)),
+                                Node::text(format!(
+                                    "ریال — میانگین هر پرونده: {} ریال",
+                                    fmt_num(avg)
+                                ))
+                                .style(rtl_text(11.5, p.txt2, 500)),
+                            ]),
+                    ]),
+                rtl_grid(
+                    if deck.mobile { 2 } else { 3 },
+                    10.,
+                    vec![
+                        sim_kpi("بازیافت شده", format!("{} ریال", fmt_num(done)), p.emerald),
+                        sim_kpi(
+                            "در انتظار بازیافت",
+                            format!("{} ریال", fmt_num(wait)),
+                            p.amber,
+                        ),
+                        sim_kpi("رشد نسبت به قبل", "+۰.۷٪".into(), p.cyan),
+                    ],
+                ),
+                Node::new(Kind::Div)
+                    .style(
+                        Style::column()
+                            .padding_edges(Insets::new(15., 17., 15., 17.))
+                            .gap(6.)
+                            .radius(16.)
+                            .background(p.bg1)
+                            .border(1., p.border_hi),
+                    )
+                    .children(vec![
+                        Node::new(Kind::Div)
+                            .style(
+                                Style::row()
+                                    .justify(Justify::SpaceBetween)
+                                    .align(Align::Center)
+                                    .wrap(),
+                            )
+                            .children(vec![
+                                Node::text(sim_label)
+                                    .id("sim-status-label")
+                                    .style(rtl_text(12.2, p.emerald, 800)),
+                                Node::text("⚡ شبیه‌ساز هوشمند نرخ وصول")
+                                    .style(rtl_text(12.2, p.cyan, 700)),
+                            ]),
+                        slider_track,
+                        Node::new(Kind::Div)
+                            .style(Style::row().justify(Justify::SpaceBetween).wrap())
+                            .children(vec![
+                                preset("۹۵٪ (هدف بهینه)", 95),
+                                preset("۵۰٪ (وضعیت فعلی)", 50),
+                                preset("۲۰٪ (حداقل)", 20),
+                            ]),
+                    ]),
+            ])
+    });
 
     // Legal Articles Selector + Morphing Causes
     let active_art_id = st.rec_art.get();
     let mut art_cards = Vec::new();
-    for art in REC_ARTICLES.iter().rev() {
+    for art in REC_ARTICLES.iter() {
         let active = active_art_id == art.id;
         let sig = st.rec_art.clone();
         let aid = art.id;
@@ -1998,6 +2521,7 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                 .style(
                     Style::column()
                         .grow(1.)
+                        .height(70.)
                         .padding(9.)
                         .gap(5.)
                         .radius(13.)
@@ -2061,7 +2585,16 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
         .collect();
 
     let legal_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 20.).width(450.))
+        .style(
+            deck.panel(
+                glass_panel(p, 20.)
+                    .padding_edges(Insets::new(21., 23., 21., 23.))
+                    .gap(12.)
+                    .min_height(378.)
+                    .justify(Justify::SpaceBetween),
+                0.45,
+            ),
+        )
         .children(vec![
             Node::new(Kind::Div)
                 .style(Style::column().gap(2.).align(Align::End))
@@ -2070,17 +2603,13 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                     Node::text("روی هر ماده کلیک کنید تا مصادیق آن نمایش داده شود")
                         .style(rtl_text(11.5, p.txt2, 400)),
                 ]),
-            Node::new(Kind::Div)
-                .style(Style::row().gap(8.))
-                .children(art_cards),
+            rtl_grid(if deck.mobile { 2 } else { 5 }, 8., art_cards),
             Node::new(Kind::Div)
                 .style(Style::column().gap(10.))
                 .children(cause_rows),
         ]);
 
-    let hero_row = Node::new(Kind::Div)
-        .style(Style::row().gap(18.).align(Align::Stretch))
-        .children(vec![legal_card, sim_card]);
+    let hero_row = deck.pair(legal_card, sim_card);
 
     // Lower Split: Distribution List + Sortable Province Recovery Table
     let dist_mode = st.rec_dist.get();
@@ -2130,7 +2659,8 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
             Node::new(Kind::Div)
                 .style(
                     Style::column()
-                        .padding_edges(Insets::new(10., 13., 10., 13.))
+                        .height(60.)
+                        .padding_edges(Insets::new(12., 15., 12., 15.))
                         .gap(6.)
                         .radius(13.)
                         .background(p.bg1)
@@ -2176,7 +2706,7 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
         .collect();
 
     let dist_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 18.).width(380.))
+        .style(deck.panel(panel_style(p), 0.42))
         .children(vec![
             Node::new(Kind::Div)
                 .style(
@@ -2195,9 +2725,7 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                                 .style(rtl_text(11.5, p.txt2, 400)),
                         ]),
                 ]),
-            Node::new(Kind::Div)
-                .style(Style::column().gap(8.))
-                .children(dist_items),
+            ranked_list(&st.dist_scroll, "توزیع پرونده‌ها", dist_items),
         ]);
 
     // Recovery Province Table
@@ -2209,7 +2737,6 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
         .map(|mut item| {
             item.cases = ((item.cases as f64) * f).round() as i64;
             item.total_amount = (item.total_amount * f).round();
-            item.recovered = (item.total_amount * (sim_pct as f64 / 100.0)).round();
             item
         })
         .filter(|item| rq.trim().is_empty() || item.name.contains(rq.trim()))
@@ -2217,8 +2744,10 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
     rec_rows.sort_by(|a, b| {
         let ord = match sort_key {
             RecSortKey::Cases => a.cases.cmp(&b.cases),
-            RecSortKey::TotalAmount => a.total_amount.total_cmp(&b.total_amount),
-            RecSortKey::Recovered => a.recovered.total_cmp(&b.recovered),
+            // A single positive rate applies to every row, preserving the total order.
+            RecSortKey::TotalAmount | RecSortKey::Recovered => {
+                a.total_amount.total_cmp(&b.total_amount)
+            }
             RecSortKey::Share => a.share.cmp(&b.share),
         };
         if sort_asc {
@@ -2228,6 +2757,7 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
         }
     });
 
+    let reset_scroll = st.rec_scroll.clone();
     let rq_sig = st.rec_query.clone();
     let rec_search = Node::widget(Widget::TextInput)
         .id("rec-search")
@@ -2250,14 +2780,17 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                 .cursor(Cursor::Text),
         )
         .on_input(move |ev| {
+            let _ = reset_scroll.set(0.);
             let _ = rq_sig.set(ev.value);
         });
 
     let sort_btn = |label: &str, key: RecSortKey, width: f32| -> View {
+        let reset = st.rec_scroll.clone();
         let sk = st.rec_sort.clone();
         let sa = st.rec_asc.clone();
         let active = sort_key == key;
         Node::widget(Widget::Button)
+            .id(format!("rec-sort-{key:?}"))
             .value(format!("{label} ⇅"))
             .style(
                 rtl_text(11.5, if active { p.cyan } else { p.txt2 }, 700)
@@ -2270,6 +2803,7 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                     }),
             )
             .on_click(move |_| {
+                let _ = reset.set(0.);
                 if sk.get() == key {
                     let _ = sa.update(|v| *v = !*v);
                 } else {
@@ -2300,7 +2834,9 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                 Node::text("#").style(rtl_text(11.5, p.txt2, 700).width(26.)),
             ]),
     );
-    for (i, r) in rec_rows.iter().take(15).enumerate() {
+    for (i, r) in rec_rows.iter().enumerate() {
+        let amount = r.total_amount;
+        let rate = st.rec_sim_pct.clone();
         let d_txt = format!(
             "{}{}٪",
             if r.delta >= 0.0 { "+" } else { "-" },
@@ -2325,8 +2861,14 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                     delta_badge(p, d_txt, r.delta >= 0.0),
                     Node::text(format!("{}٪", to_fa(&r.share.to_string())))
                         .style(rtl_text(11.8, p.txt1, 500).width(58.)),
-                    Node::text(format!("{} ریال", fmt_short(r.recovered)))
-                        .style(rtl_text(11.8, p.emerald, 800).width(95.)),
+                    Node::text("")
+                        .style(rtl_text(11.8, p.emerald, 800).width(95.))
+                        .children(vec![dynamic(move || {
+                            format!(
+                                "{} ریال",
+                                fmt_short((amount * rate.get() as f64 / 100.).round())
+                            )
+                        })]),
                     Node::text(format!("{} ریال", fmt_short(r.total_amount)))
                         .style(rtl_text(11.8, p.txt1, 600).width(95.)),
                     Node::text(fmt_int_fa(r.cases)).style(rtl_text(11.8, p.txt2, 600).width(62.)),
@@ -2338,7 +2880,7 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
     }
 
     let table_card = Node::new(Kind::Div)
-        .style(glass_panel(p, 18.).grow(1.))
+        .style(deck.panel(panel_style(p), 0.58))
         .children(vec![
             Node::new(Kind::Div)
                 .style(
@@ -2359,14 +2901,10 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
                                 .style(rtl_text(11.5, p.txt2, 400)),
                         ]),
                 ]),
-            Node::new(Kind::Div)
-                .style(Style::column().gap(6.))
-                .children(table_rows),
+            table(deck, p, &st.rec_scroll, "جدول بازیافت", table_rows),
         ]);
 
-    let lower_row = Node::new(Kind::Div)
-        .style(Style::row().gap(18.).align(Align::Start))
-        .children(vec![table_card, dist_card]);
+    let lower_row = deck.pair(table_card, dist_card);
 
     Node::new(Kind::Div)
         .style(Style::column().gap(18.))
@@ -2376,6 +2914,9 @@ fn render_recovery(st: &AtlasState, p: Palette) -> View {
 fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
     let query = cx.signal(String::new());
     let q_in = query.clone();
+    let offset = cx.signal(0.);
+    let reset = offset.clone();
+    let responsive = st.clone();
     let p = if st.dark.get() {
         Palette::DARK
     } else {
@@ -2385,28 +2926,28 @@ fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
     let search = Node::widget(Widget::TextInput)
         .id("cmd-palette-input")
         .label("جستجوی استان، تب یا دستور")
-        .placeholder("نام استان، تب یا دستور را تایپ کنید (مثلاً: اصفهان، بازیافت، تم)...")
+        .placeholder(if st.deck().mobile {
+            "نام استان، تب یا دستور..."
+        } else {
+            "نام استان، تب یا دستور را تایپ کنید (مثلاً: اصفهان، بازیافت، تم)..."
+        })
         .style(
-            Style::column()
-                .width_percent(100.)
-                .height(42.)
-                .padding_edges(Insets::new(10., 14., 10., 14.))
-                .radius(12.)
-                .background(p.bg1)
-                .border(1., p.border_hi)
-                .color(p.txt1)
-                .font_family("Vazirmatn")
-                .font_size(13.5)
-                .text_direction(TextDirection::RightToLeft)
-                .text_align(TextAlign::Right)
-                .cursor(Cursor::Text),
+            rtl_text(14., p.txt1, 400)
+                .width(0.)
+                .grow(1.)
+                .height(26.)
+                .margin(Insets::new(0., 0., 0., 42.))
+                .padding(2.)
+                .focus_color(rustx::TRANSPARENT)
+                .cursor(Cursor::Text)
+                .clip(),
         )
         .on_input(move |ev| {
+            let _ = reset.set(0.);
             let _ = q_in.set(ev.value);
         });
 
     let cmd_overlay = st.cmd_open.clone();
-    let export_cx = cx.clone();
     let results = dynamic(move || {
         let q = query.get();
         let trimmed = q.trim();
@@ -2460,9 +3001,8 @@ fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
                 "دانلود خروجی CSV".into(),
                 "دستور",
                 Box::new({
-                    let c = export_cx.clone();
                     let s = st.clone();
-                    move || trigger_export(&c, &s)
+                    move || trigger_export(&s)
                 }),
             ),
         ];
@@ -2488,7 +3028,7 @@ fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
         let filtered: Vec<View> = items
             .into_iter()
             .filter(|(label, _, _)| trimmed.is_empty() || label.contains(trimmed))
-            .take(10)
+            .take(if trimmed.is_empty() { 10 } else { usize::MAX })
             .map(|(label, tag, run)| {
                 let close = st.cmd_open.clone();
                 Node::new(Kind::Div)
@@ -2496,9 +3036,8 @@ fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
                     .style(
                         Style::row()
                             .padding_edges(Insets::new(10., 14., 10., 14.))
+                            .height(41.)
                             .radius(11.)
-                            .background(p.bg1)
-                            .border(1., p.border)
                             .justify(Justify::SpaceBetween)
                             .align(Align::Center)
                             .cursor(Cursor::Pointer)
@@ -2519,45 +3058,135 @@ fn command_palette_modal(cx: &Scope, st: AtlasState) -> View {
                                 .radius(6.)
                                 .background(p.bg2),
                         ),
-                        Node::text(label).style(rtl_text(13.0, p.txt1, 600)),
+                        Node::text(label).style(rtl_text(13.0, p.txt1, 700).shrink(1.)),
                     ])
             })
             .collect();
 
-        Node::new(Kind::Div)
-            .style(Style::column().gap(6.))
-            .children(filtered)
+        let limit = (st.deck().height * 0.88 - 68.).clamp(41., 320.);
+        let extent = filtered.len() as f32 * 41. + 16.;
+        list_body(
+            &offset,
+            "نتایج جستجو",
+            limit,
+            extent,
+            Node::new(Kind::Div)
+                .style(Style::column().padding(8.).gap(0.))
+                .children(filtered),
+        )
     });
 
-    dialog(
-        cmd_overlay,
-        "جستجوی سریع اطلس",
-        Node::new(Kind::Div)
+    dynamic(move || {
+        let deck = responsive.deck();
+        let close = cmd_overlay.clone();
+        let escape = cmd_overlay.clone();
+        let dismiss = cmd_overlay.clone();
+        let panel_width = (deck.width * 0.92).min(560.);
+        Node::widget(Widget::Dialog)
+            .id("cmd-dialog")
+            .label("جستجوی سریع اطلس")
             .style(
                 Style::column()
-                    .width(520.)
-                    .gap(12.)
-                    .padding(6.)
-                    .background(p.glass_strong),
+                    .width(deck.width)
+                    .max_width(deck.width)
+                    .height(deck.height)
+                    .align(Align::Center)
+                    .padding_edges(Insets::new(deck.height * 0.12, 0., 0., 0.))
+                    .backdrop_blur(8.)
+                    .background(rgba(0x020617, 166)),
             )
+            .on_key_down(move |e| {
+                if e.data.key == "Escape" && !e.data.composing {
+                    escape.close();
+                    e.prevent_default();
+                }
+            })
+            .on_wheel(|e| e.prevent_default())
             .children(vec![
-                Node::text("جستجوی سریع استان، تب یا دستور").style(rtl_text(15.5, p.txt1, 800)),
-                search,
-                results,
-            ]),
-    )
+                Node::widget(Widget::Button)
+                    .id("cmd-backdrop")
+                    .label("بستن جستجو")
+                    .tab_index(-1)
+                    .style(
+                        Style::column()
+                            .absolute()
+                            .left(Length::Px(0.))
+                            .top(Length::Px(0.))
+                            .width(deck.width)
+                            .height(deck.height),
+                    )
+                    .on_click(move |_| dismiss.close()),
+                Node::new(Kind::Div)
+                    .role("group")
+                    .label("جستجوی سریع")
+                    .style(
+                        Style::column()
+                            .width(panel_width)
+                            .padding(1.)
+                            .gap(0.)
+                            .radius(20.)
+                            .background(p.glass_strong)
+                            .border(1., p.border_hi)
+                            .hover(HoverStyle::default()),
+                    )
+                    .children(vec![
+                        Node::new(Kind::Div)
+                            .style(
+                                Style::row()
+                                    .height(50.)
+                                    .gap(10.)
+                                    .padding_edges(Insets::new(0., 18., 0., 18.))
+                                    .align(Align::Center),
+                            )
+                            .children(vec![
+                                search.clone(),
+                                icon_canvas(DockIcon::Search, 18., p.cyan),
+                            ]),
+                        Node::new(Kind::Div).style(Style::column().height(1.).background(p.border)),
+                        results.clone(),
+                        Node::widget(Widget::Button)
+                            .id("cmd-escape")
+                            .value("ESC")
+                            .style(
+                                rtl_center(10., p.txt2, 500)
+                                    .absolute()
+                                    .top(Length::Px(15.))
+                                    .left(Length::Px(18.))
+                                    .width(32.)
+                                    .height(22.)
+                                    .background(p.bg2)
+                                    .border(1., p.border)
+                                    .radius(6.)
+                                    .cursor(Cursor::Pointer),
+                            )
+                            .on_click(move |_| close.close()),
+                    ]),
+            ])
+    })
 }
 
 pub fn app(cx: Scope) -> View {
+    let hovered_prov = cx.signal(None::<(&'static str, f32, f32)>);
+    let hover = hovered_prov.clone();
     let st = AtlasState {
+        owner: cx.clone(),
+        viewport: cx
+            .context::<rustx_engine::Viewport>()
+            .map(|v| v.0)
+            .unwrap_or_else(|| cx.signal((1440., 900.))),
+        auth_scroll: cx.signal(0.),
+        rec_scroll: cx.signal(0.),
+        branch_scroll: cx.signal(0.),
+        dist_scroll: cx.signal(0.),
         view: cx.signal(ViewTab::Overview),
         dark: cx.signal(true),
         dock_tip: cx.signal(None),
         ov_range: cx.signal(TimeRange::M12),
         map_lens: cx.signal(MapLens::All),
         selected_prov: cx.signal("all".to_owned()),
-        hovered_prov: cx.signal(None),
-        map_camera: cx.signal(default_map_camera()),
+        hover_id: cx.memo(move || hover.get().map(|(id, _, _)| id)),
+        hovered_prov,
+        map_camera: cx.signal(Camera::default()),
         auth_range: cx.signal(TimeRange::M12),
         auth_branch: cx.signal(None),
         auth_mode: cx.signal(AuthViewMode::Cards),
@@ -2575,13 +3204,7 @@ pub fn app(cx: Scope) -> View {
         toast: cx.signal(None),
     };
 
-    let mut k_shortcut = Shortcut::new("k");
-    k_shortcut.ctrl = true;
-    let open_cmd = Command::new("atlas-open-cmd", "جستجوی سریع", {
-        let o = st.cmd_open.clone();
-        move || o.show()
-    })
-    .with_shortcut(k_shortcut);
+    let open_cmd = st.cmd_open.clone();
 
     let palette_modal = {
         let st = st.clone();
@@ -2596,7 +3219,6 @@ pub fn app(cx: Scope) -> View {
         })
     };
 
-    let root_cx = cx.clone();
     let main_shell = {
         let st = st.clone();
         dynamic(move || {
@@ -2612,10 +3234,17 @@ pub fn app(cx: Scope) -> View {
             };
             let toast_banner = if let Some(msg) = st.toast.get() {
                 let clear_t = st.toast.clone();
+                let size = st.deck();
                 Node::new(Kind::Div)
                     .role("button")
+                    .overlay(true)
                     .style(
                         Style::row()
+                            .width(290.)
+                            .left(Length::Px(size.width * 0.5 - 145.))
+                            .top(Length::Px(
+                                size.height - if size.mobile { 134. } else { 74. },
+                            ))
                             .padding_edges(Insets::new(10., 18., 10., 18.))
                             .radius(12.)
                             .background(p.glass_strong)
@@ -2636,30 +3265,44 @@ pub fn app(cx: Scope) -> View {
                 Node::fragment(vec![])
             };
 
+            let deck = st.deck();
             Node::new(Kind::Div)
                 .id("atlas-root")
-                .commands(vec![open_cmd.clone()])
                 .style(
                     Style::column()
                         .width_percent(100.)
-                        .min_height(900.)
-                        .padding(18.)
-                        .gap(14.)
+                        .min_height(deck.height)
+                        .padding_edges(if deck.mobile {
+                            Insets::new(14., 14., 92., 14.)
+                        } else {
+                            Insets::new(18., 132., 36., 24.)
+                        })
+                        .gap(0.)
                         .background(p.bg0)
                         .color(p.txt1),
                 )
-                .children(vec![Node::new(Kind::Div)
-                    .style(Style::row().gap(18.).align(Align::Start))
-                    .children(vec![
-                        Node::new(Kind::Div)
-                            .style(Style::column().grow(1.).gap(14.))
-                            .children(vec![stage_content, toast_banner]),
-                        render_dock(&root_cx, &st, p),
-                    ])])
+                .children(vec![
+                    crate::atmosphere::sky(st.viewport.clone()),
+                    stage_content,
+                    toast_banner,
+                    render_dock(&st, p),
+                ])
         })
     };
 
     Node::new(Kind::Div)
         .style(Style::column().width_percent(100.))
+        .on_key_down(move |e| {
+            if (e.data.ctrl || e.data.meta)
+                && !e.data.alt
+                && !e.data.composing
+                && e.data.key.eq_ignore_ascii_case("k")
+            {
+                if !open_cmd.open.get() {
+                    open_cmd.show();
+                }
+                e.prevent_default();
+            }
+        })
         .children(vec![main_shell, palette_modal])
 }

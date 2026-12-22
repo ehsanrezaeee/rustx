@@ -61,7 +61,7 @@ impl Default for TextEngine {
         Self {
             system: FontSystem::new_with_locale_and_db("en-US".into(), db),
             fonts: HashMap::new(),
-            cache: BudgetCache::new(256, 2 * 1024 * 1024),
+            cache: BudgetCache::new(1024, 2 * 1024 * 1024),
             epoch: 0,
             font_bytes: include_bytes!("../assets/DejaVuSans.ttf").len()
                 + include_bytes!("../assets/NotoEmoji.ttf").len(),
@@ -225,6 +225,21 @@ impl TextEngine {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
+        // Resolve weight within the selected family before falling back.
+        let family = typography
+            .family
+            .as_deref()
+            .map_or(Family::SansSerif, Family::Name);
+        let db = self.system.db();
+        let requested = cosmic_text::Weight(typography.weight);
+        let weight = db
+            .query(&fontdb::Query {
+                families: &[family],
+                weight: requested,
+                ..Default::default()
+            })
+            .and_then(|id| db.face(id))
+            .map_or(requested, |face| face.weight);
         buffer.set_text(
             &mut self.system,
             &directed,
@@ -235,7 +250,7 @@ impl TextEngine {
                         .as_deref()
                         .map_or(Family::SansSerif, Family::Name),
                 )
-                .weight(cosmic_text::Weight(typography.weight)),
+                .weight(weight),
             Shaping::Advanced,
         );
         for line in &mut buffer.lines {

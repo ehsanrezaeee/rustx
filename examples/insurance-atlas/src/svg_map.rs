@@ -204,7 +204,47 @@ fn rotate_around(angle_deg: f64, cx: f64, cy: f64) -> Transform {
     Transform([c, s, -s, c, tx, ty])
 }
 
-pub fn build_iran_map_scene(
+// Keep the moving ink separate from the cached province and label pixels.
+pub fn radar_scene(phase: f64) -> Rc<CanvasScene> {
+    let progress = 1. - (1. - phase).powi(3);
+    let shapes = crate::data::IRAN_DATA
+        .iter()
+        .filter(|data| data.beacon)
+        .enumerate()
+        .map(|(i, data)| {
+            let (segments, bounds) = circle_outline(
+                data.lx + MAP_OFFSET_X,
+                data.ly + MAP_OFFSET_Y - 11.,
+                4. + 15. * progress,
+                28,
+            );
+            DrawShape {
+                id: i as u64 + 1,
+                bounds,
+                fill: TRANSPARENT,
+                primitive: Primitive::StrokePath {
+                    segments,
+                    width: 1.8,
+                    color: rgba(0x22D3EE, (230. * (1. - progress)) as u8),
+                    round_cap: true,
+                    dash: None,
+                },
+                transform: Transform::default(),
+            }
+        })
+        .collect();
+    Rc::new(CanvasScene::new(shapes).expect("radar rings"))
+}
+
+pub fn province_highlight(p: Palette, lens: MapLens, pid: &str) -> Rc<CanvasScene> {
+    build_layer(p, lens, "all", Some(pid))
+}
+
+pub fn build_iran_map_scene(p: Palette, lens: MapLens, selected: &str) -> Rc<CanvasScene> {
+    build_layer(p, lens, selected, None)
+}
+
+fn build_layer(
     palette: Palette,
     lens: MapLens,
     selected_prov: &str,
@@ -214,132 +254,75 @@ pub fn build_iran_map_scene(
     let mut shapes = Vec::with_capacity(160);
 
     // 1. Caspian Sea & Persian Gulf with linear gradients matching index.html
-    let cb = map.caspian.1;
-    shapes.push(DrawShape {
-        id: 1,
-        bounds: cb,
-        fill: TRANSPARENT,
-        primitive: Primitive::GradientPath {
-            segments: map.caspian.0.clone(),
-            start: ((cb.x0 + cb.x1) * 0.5, cb.y1),
-            end: ((cb.x0 + cb.x1) * 0.5, cb.y0),
-            stops: vec![(0.0, palette.map_sea_1), (1.0, palette.map_sea_2)],
-            stroke: None,
-        },
-        transform: Transform::default(),
-    });
-    let gb = map.gulf.1;
-    shapes.push(DrawShape {
-        id: 2,
-        bounds: gb,
-        fill: TRANSPARENT,
-        primitive: Primitive::GradientPath {
-            segments: map.gulf.0.clone(),
-            start: (gb.x0 + gb.width() * 0.15, gb.y0 + gb.height() * 0.10),
-            end: (gb.x0 + gb.width() * 0.88, gb.y0 + gb.height() * 0.95),
-            stops: vec![(0.0, palette.map_sea_1), (1.0, palette.map_sea_2)],
-            stroke: None,
-        },
-        transform: Transform::default(),
-    });
-
+    if hovered_prov.is_none() {
+        let cb = map.caspian.1;
+        shapes.push(DrawShape {
+            id: 1,
+            bounds: cb,
+            fill: TRANSPARENT,
+            primitive: Primitive::GradientPath {
+                segments: map.caspian.0.clone(),
+                start: ((cb.x0 + cb.x1) * 0.5, cb.y1),
+                end: ((cb.x0 + cb.x1) * 0.5, cb.y0),
+                stops: vec![(0.0, palette.map_sea_1), (1.0, palette.map_sea_2)],
+                stroke: None,
+            },
+            transform: Transform::default(),
+        });
+        let gb = map.gulf.1;
+        shapes.push(DrawShape {
+            id: 2,
+            bounds: gb,
+            fill: TRANSPARENT,
+            primitive: Primitive::GradientPath {
+                segments: map.gulf.0.clone(),
+                start: (gb.x0 + gb.width() * 0.15, gb.y0 + gb.height() * 0.10),
+                end: (gb.x0 + gb.width() * 0.88, gb.y0 + gb.height() * 0.95),
+                stops: vec![(0.0, palette.map_sea_1), (1.0, palette.map_sea_2)],
+                stroke: None,
+            },
+            transform: Transform::default(),
+        });
+    }
     // 2. 31 Provinces (hit-testable with shape_id 100..130)
-    // Paint non-hovered/non-selected first, then hovered, then selected on top so bright strokes stay crisp
-    let mut deferred_hover = None;
-    let mut deferred_selected = None;
-
-    for prov in &map.provinces {
-        let is_selected = selected_prov == prov.id;
-        let is_hovered = hovered_prov == Some(prov.id.as_str());
-        if is_selected {
-            deferred_selected = Some(prov);
-            continue;
-        }
-        if is_hovered {
-            deferred_hover = Some(prov);
-            continue;
-        }
-        let data = find_province(&prov.id);
-        let lvl = data.lens_level(lens);
-        shapes.push(DrawShape {
-            id: prov.shape_id,
-            bounds: prov.bounds,
-            fill: palette.heat_color(lvl),
-            primitive: Primitive::Path {
-                segments: prov.segments.clone(),
-                stroke: Some((1.1, palette.map_stroke)),
-            },
-            transform: Transform::default(),
-        });
-    }
-    if let Some(prov) = deferred_hover {
-        let data = find_province(&prov.id);
-        let fill = brighten_rgb(palette.heat_color(data.lens_level(lens)), 1.20);
+    // Trace the selected border last so adjacent strokes cannot cover it.
+    let mut provinces: Vec<_> = map
+        .provinces
+        .iter()
+        .filter(|prov| hovered_prov.is_none_or(|id| id == prov.id))
+        .collect();
+    provinces.sort_by_key(|prov| selected_prov == prov.id);
+    for prov in provinces {
+        let color = palette.heat_color(find_province(&prov.id).lens_level(lens));
+        let (fill, stroke) = if selected_prov == prov.id {
+            (brighten_rgb(color, 1.22), (2.8, 0x38BDF8))
+        } else if hovered_prov.is_some() {
+            (brighten_rgb(color, 1.18), (2., palette.cyan))
+        } else {
+            (color, (1., palette.map_stroke))
+        };
         shapes.push(DrawShape {
             id: prov.shape_id,
             bounds: prov.bounds,
             fill,
             primitive: Primitive::Path {
                 segments: prov.segments.clone(),
-                stroke: Some((2.1, palette.cyan)),
-            },
-            transform: Transform::default(),
-        });
-    }
-    if let Some(prov) = deferred_selected {
-        let data = find_province(&prov.id);
-        let fill = brighten_rgb(palette.heat_color(data.lens_level(lens)), 1.24);
-        shapes.push(DrawShape {
-            id: prov.shape_id,
-            bounds: prov.bounds,
-            fill,
-            primitive: Primitive::Path {
-                segments: prov.segments.clone(),
-                stroke: Some((2.8, 0x38BDF8)),
+                stroke: Some(stroke),
             },
             transform: Transform::default(),
         });
     }
 
-    // 3. Hotspot radar beacons (IDs >= 500, translucent concentric rings + core dot)
+    // 3. Hotspot radar beacons (IDs >= 500, static cores under the animated rings)
     let mut next_decor_id = 500_u64;
     for prov in &map.provinces {
+        if hovered_prov.is_some_and(|id| id != prov.id) {
+            continue;
+        }
         let data = find_province(&prov.id);
         if data.beacon {
             let cx = data.lx + MAP_OFFSET_X;
             let cy = data.ly + MAP_OFFSET_Y - 11.0;
-
-            let (outer_s, outer_b) = circle_outline(cx, cy, 14.5, 24);
-            shapes.push(DrawShape {
-                id: next_decor_id,
-                bounds: outer_b,
-                fill: TRANSPARENT,
-                primitive: Primitive::StrokePath {
-                    segments: outer_s,
-                    width: 1.4,
-                    color: rgba(0x22D3EE, 72),
-                    round_cap: true,
-                    dash: None,
-                },
-                transform: Transform::default(),
-            });
-            next_decor_id += 1;
-
-            let (mid_s, mid_b) = circle_outline(cx, cy, 9.0, 24);
-            shapes.push(DrawShape {
-                id: next_decor_id,
-                bounds: mid_b,
-                fill: TRANSPARENT,
-                primitive: Primitive::StrokePath {
-                    segments: mid_s,
-                    width: 1.8,
-                    color: rgba(0x22D3EE, 170),
-                    round_cap: true,
-                    dash: None,
-                },
-                transform: Transform::default(),
-            });
-            next_decor_id += 1;
 
             let (c_s, c_b) = circle_outline(cx, cy, 3.6, 16);
             shapes.push(DrawShape {
@@ -358,6 +341,9 @@ pub fn build_iran_map_scene(
 
     // 4. Province labels (centered Vazirmatn StyledText + rotation + dark contrast shadow)
     for prov in &map.provinces {
+        if hovered_prov.is_some_and(|id| id != prov.id) {
+            continue;
+        }
         let data = find_province(&prov.id);
         let lvl = data.lens_level(lens);
         let label_color = if palette.dark || lvl >= 4 {
@@ -387,7 +373,7 @@ pub fn build_iran_map_scene(
                 text: label_text,
                 size: font_size,
                 align: TextAlign::Center,
-                weight: 600,
+                weight: 700,
                 family: Some("Vazirmatn".into()),
                 shadow: if palette.dark {
                     Some(rgba(0x000000, 140))
@@ -400,5 +386,9 @@ pub fn build_iran_map_scene(
         next_decor_id += 1;
     }
 
-    Rc::new(CanvasScene::new(shapes).expect("valid Iran map CanvasScene"))
+    Rc::new(
+        CanvasScene::new(shapes)
+            .expect("valid Iran map CanvasScene")
+            .cached(),
+    )
 }

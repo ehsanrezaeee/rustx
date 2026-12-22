@@ -57,7 +57,9 @@ impl CanvasFrame {
     ) -> Option<Self> {
         let style = &b.node.style;
         let color = style.background?;
-        if style.gradient.is_some()
+        if rustx_core::color_parts(color).3 != 255
+            || !style.gradient_stops.is_empty()
+            || style.gradient.is_some()
             || style.border.is_some()
             || style.opacity != 1.
             || ids.len() > 4096
@@ -104,6 +106,9 @@ impl CanvasFrame {
         let mut shapes = Vec::with_capacity(ids.len());
         for &id in ids {
             let shape = scene.shape(id);
+            if rustx_core::color_parts(shape.fill).3 != 255 {
+                return None;
+            }
             let Primitive::Rect { radius } = shape.primitive else {
                 return None;
             };

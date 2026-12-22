@@ -473,7 +473,7 @@ impl SceneEngine {
                 ..
             } => {
                 let path = crate::drawing::shape_path(item);
-                let mut stroke = Stroke::new(*width);
+                let mut stroke = Stroke::new(*width).with_caps(vello::kurbo::Cap::Butt);
                 if *round_cap {
                     stroke = stroke
                         .with_caps(vello::kurbo::Cap::Round)
@@ -850,8 +850,8 @@ impl SceneEngine {
                 Some(
                     scale_transform
                         * Affine::translate((
-                            b.rect.x0 + f64::from(s.translate.0),
-                            b.rect.y0 + f64::from(s.translate.1),
+                            b.rect.x0 + f64::from(s.translate.0 - b.node.style.translate.0),
+                            b.rect.y0 + f64::from(s.translate.1 - b.node.style.translate.1),
                         )),
                 ),
             );
@@ -879,7 +879,7 @@ impl SceneEngine {
                 scene.stroke(
                     &Stroke::new(2.),
                     scale_transform,
-                    color(0x8ef0c5),
+                    color(s.focus_color),
                     None,
                     &RoundedRect::from_rect(b.rect.inset(2.), f64::from(s.radius)),
                 );

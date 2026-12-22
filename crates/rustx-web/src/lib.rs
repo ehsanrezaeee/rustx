@@ -668,7 +668,7 @@ impl WebApp {
         if dirty {
             self.cpu.sync_images(&self.engine.painter);
             self.cpu.clear_color = self.engine.root_background();
-            let focus = self.engine.focused_node();
+            let focus = self.engine.paint_focus();
             let hovered = self.engine.hovered_node();
             if let Some(b) = &self.engine.boxes {
                 self.cpu.draw_with_state(
