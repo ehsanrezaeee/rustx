@@ -1,5 +1,7 @@
 # RustX
 
+**AI agents and contributors** should read [AGENTS.md](AGENTS.md) first and use the [GPUI roadmap](docs/ROADMAP.md) for task order and evidence.
+
 RustX is an experimental UI framework for building browser canvas and native desktop apps from the same Rust source. It uses TSX-like `rustx!` markup for typed components and has its own runtime and renderer. Rust owns state, layout, text shaping, editing, and the scene. In the browser, WebAssembly draws the UI and a small JavaScript host connects it to browser APIs.
 
 ## Where RustX is today
@@ -13,14 +15,24 @@ The source-built demo includes mount-once components, reactive state, typed layo
 | macOS native | The source-built demo passed CPU startup on the macOS 15 Intel CI runner and on macOS 27.0.1 with Apple Silicon. An AppKit form replay on Apple Silicon passed keyboard traversal, nested focus reveal, and stacked dialog restoration with native accessibility readback. |
 | Linux native | Debian 12 amd64 passed X11 CPU startup, keyboard form, nested-scroll focus, and dialog restoration replays under Xvfb. Physical desktop and Wayland checks remain open. |
 
-The active work is **RP-010 native rendering**, with Metal presentation on Apple Silicon, Direct3D 12 startup on Windows, and controlled renderer recovery on both. The [roadmap](docs/ROADMAP.md) tracks those results and the remaining native input and accessibility checks. The [feature guide](docs/FEATURES.md) lists what you can try today.
+## Option B — GPUI as the primary renderer
 
-## Where RustX is headed
+**Current phase — Development.** RustX runs on CPU and Vello today. The [next task, G1.1](docs/ROADMAP.md#current-status-and-next-action), is to verify and pin the upstream GPUI revision and review its licenses. GPUI has no working selection flag or verified results yet.
 
-- **Web.** Match or beat optimized vanilla JavaScript drawing the same interface to canvas. Compare rendering time and responsiveness with equivalent output and interactions.
-- **Native.** Build pure-Rust apps for Windows, macOS, and Linux that run substantially faster and respond more smoothly than equivalent browser apps on the same hardware. Use Rust for native rendering, networking, background work, and optional application HTTP servers.
+RustX will continue to run the application. An adapter will translate RustX drawing commands into [GPUI](https://github.com/zed-industries/gpui) primitives.
 
-These are performance targets awaiting comparative measurements. Remaining native platform checks include a physical Linux desktop replay and live IME and Narrator checks on Windows. CI checks native CPU startup on Windows, macOS, and Linux X11. The benchmark plan starts with a scene editor, a large data workspace, and a live telemetry dashboard. [Vision and implementation stages](docs/VISION_IMPLEMENTATION.md)
+```text
+RustX components and signals
+    → RustX layout, shaping, editing and hit testing
+    → RustX display list and frame changes
+        ├── GPUI adapter   (planned primary renderer)
+        ├── Vello adapter  (temporary migration and rollback path)
+        └── CPU adapter    (long-term compatibility and recovery)
+```
+
+For example, dragging the Atlas map should change a layer transform while the province geometry, labels and surrounding dashboard stay reusable. RustX still decides which province a click selects. Switching backends must preserve the camera and selection.
+
+The [five migration phases](docs/ROADMAP.md#migration-phases) take GPUI from an opt-in development experiment to the primary integration-test path, then the release default on verified platforms. Once every supported target has replacement coverage, RustX will retire Vello and maintain GPUI with CPU fallback. See the [implementation contract](docs/FEATURES.md#option-b-implementation-contract) for the interface and first test.
 
 ## Try the demo
 
@@ -103,4 +115,6 @@ rustx dev --target web
 
 Use `rustx dev --target native` on a supported desktop host. The built-in demo runs without Node or Python. Node is used for contributor formatting, dependency audits, and optional editor packaging.
 
-The [agent guide](docs/AGENT_GUIDE.md) points contributors to the active milestone, relevant code, and validation requirements.
+## Licensing
+
+Original RustX code uses the [MIT license](LICENSE). See [attribution and redistribution](NOTICE.md) for third-party terms and the GPUI intake process.

@@ -31,6 +31,60 @@ pub fn app(cx: Scope) -> View {
 - Canvas drawing, images, viewport transforms, hit testing, and virtual lists. The browser uses WebGPU when available and can use the Rust CPU renderer. Native desktop rendering uses the same scene with platform-specific presentation.
 - The native host retries a GPU surface timeout. If the GPU renderer fails, the host can resume on CPU with the same application state.
 
+## Option B implementation contract
+
+**Target architecture.** GPUI will be the primary renderer. RustX will retain CPU for compatibility and recovery and retire Vello after verified replacement on all supported platforms. See [current status and next action](ROADMAP.md#current-status-and-next-action) for the active task.
+
+Today the GPU path builds a Vello scene in `Engine::prepare_frame`. The CPU path updates hit regions there and paints layout boxes through `CpuRenderer::draw_with_state`. Option B moves shared paint decisions into RustX. The [migration phases](ROADMAP.md#migration-phases) distinguish the temporary opt-in experiment, primary development path, per-platform release rollout, Vello removal and long-term maintenance.
+
+### Proposed interface
+
+This sketch defines the intended boundary. The types are illustrative and have no public API commitment.
+
+```rust,ignore
+pub enum DrawCommand {
+    Quad(Quad),
+    Shadow(Shadow),
+    GlyphRun(GlyphRun),
+    Image(ImageId, Rect),
+    Path(Path),
+    PushClip(Clip),
+    PushTransform(Transform),
+    PushOpacity(f32),
+    Pop,
+    RetainedLayer(LayerId),
+}
+
+pub trait Renderer {
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), RenderError>;
+    fn render(
+        &mut self,
+        list: &DisplayList,
+        resources: &FrameResources,
+        changes: &FrameDelta,
+    ) -> Result<(), RenderError>;
+}
+```
+
+RustX defines the command and resource types. Keep the list in painter order and balance every push with a pop. Express geometry in logical pixels and apply device scale once. Keep the complete frame replayable even when only one node changes. Use the existing `FrameDelta` as an invalidation hint. A new backend or a lost device needs a full replay.
+
+### Implementation sequence
+
+| Step | Where | Change and verification |
+| --- | --- | --- |
+| 1. Prove one surface | Proposed `rustx-gpui` adapter | Feed a minimal recorded RustX card to GPUI. Try direct scene submission first, then a single custom element if necessary. Compare clipping, shadow, image, path and mixed-direction text against CPU output. |
+| 2. Extract common painting | `crates/rustx-engine/src/lib.rs` and `scene.rs` | After layout, produce hit regions and an ordered display list from the same frame. Include overlays, focus, selection, caret and drag previews. Test ordering and stack balance with a recording renderer. |
+| 3. Migrate existing paths | `crates/rustx-engine/src/cpu.rs`, `scene.rs` and `gpu.rs` | Replay the same list through CPU and Vello. Verify output at multiple scales and compare cached frames to cold redraws. Keep Vello selectable during migration for comparison and rollback. |
+| 4. Translate to GPUI | Proposed `rustx-gpui` adapter | Map RustX resources by stable ID and revision. Resolve glyphs against the exact shaped font face, preserve positions and invalidate atlas entries on font changes or device loss. Keep backend types private. |
+| 5. Present and recover | `crates/rustx-engine/src/host.rs`, `crates/rustx-web/src/lib.rs`, `export.rs` and `web/` | Default to GPUI on validated targets. If acceleration is unavailable or fails, discard any incomplete frame and replay the whole list on CPU without remounting. Report the fallback reason. |
+
+### Application acceptance tests
+
+- **Map pan** — Reuse province paths and glyphs. Update the camera transform and confirm hit testing follows the displayed map, including after resize.
+- **Recovery slider** — Update the gauge, thumb and dependent amounts. Count layout and paint work on unrelated panels and verify the final value after switching views.
+- **Backend recovery** — Force an unsupported command and a lost surface separately. Check the full frame, focus, selection, scrolling, camera and mount counts after fallback.
+- **Host parity** — Run unchanged lab and Atlas sources on Windows and in the browser. Confirm accessibility and editing still use the RustX model. Record evidence against the [roadmap](ROADMAP.md#measurement-protocol).
+
 ## Interaction and services
 
 - Pointer, keyboard, wheel, and touch event paths. Widgets include buttons, text fields, choices, sliders, dialogs, and lists.
@@ -77,4 +131,4 @@ In the data workspace, filter by `Team 03` and enter `5004` in **Go to record ID
 
 Live telemetry starts a 60-second local feed when you open the route. Drag the chart or use **Show earlier samples** to pan. Use **Query controls** to change the dataset. Pause freezes the latest values, and Resume jumps to the current sample. The four channel readouts expose the latest values as text.
 
-The isolated compiler runs locally on supported hosts. The ordinary demo can run without it. For editor support, install rust-analyzer and run `npm run package:editor` to build the optional VS Code extension. Native IME, human screen-reader use, and physical mobile coverage still require verification. The browser and native speed goals have their own evidence requirements. [Vision implementation guide](VISION_IMPLEMENTATION.md)
+The isolated compiler runs locally on supported hosts. The ordinary demo can run without it. For editor support, install rust-analyzer and run `npm run package:editor` to build the optional VS Code extension. Native IME, human screen-reader use, and physical mobile coverage still require verification. See the [GPUI roadmap](ROADMAP.md) for comparison workloads and adoption criteria.
